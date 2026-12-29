@@ -1,0 +1,13 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+src-tauri/target/
+
+# Local compiled binaries (distributed via GitHub Releases)
+app/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+*.old.exe
