@@ -15,6 +15,16 @@
 
 ---
 
+## 🖼️ 直播间实机效果预览（右下角大肥鱼 · 绿幕抠像零杂边）
+
+| 默认日常「生活流」状态 | Q 版桌台同步状态 |
+| :---: | :---: |
+| ![默认日常状态](./docs/previews/01-idle-daily.jpg) | ![Q版桌台状态](./docs/previews/02-q-typing-desk.jpg) |
+| **Q 版高频敲击 + 按键字母飞出** | **渐进冒火敲电脑暴走状态** |
+| ![Q版打字连击](./docs/previews/03-q-typing-combo.jpg) | ![渐进冒火暴走](./docs/previews/04-fiery-overdrive.jpg) |
+
+---
+
 ## ✨ 核心功能
 
 ### 1. 双形态全局键盘同步映射（支持全局快捷键一键切换）
