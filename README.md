@@ -54,7 +54,10 @@
 
 ## 📦 快速使用（推荐下载 Release 绿色包）
 
-1. 前往本仓库 [**Releases · `dafeiyu3.0`**](https://github.com/qiuqiulj/dafeiyu-live-pet/releases/tag/dafeiyu3.0) 下载 `dafeiyu3.0-win-x64.zip` 并解压到任意文件夹。
+- **最新版本（推荐）**：前往 [**Releases · `dafeiyu3.0`**](https://github.com/qiuqiulj/dafeiyu-live-pet/releases/tag/dafeiyu3.0) 下载 `dafeiyu3.0-win-x64.zip`（含手柄映射、Q 版握柄动画与 AI 弹幕语音互动）。
+- **经典轻量版**：如果你只需要纯键鼠映射 + 直播绿幕，也可前往 [**Releases · `dafeiyu1.0`**](https://github.com/qiuqiulj/dafeiyu-live-pet/releases/tag/dafeiyu1.0) 下载 `dafeiyu1.0-win-x64.zip`。
+
+1. 下载并解压压缩包到任意文件夹。
 2. 双击 **`启动大肥鱼桌宠.vbs`** 静默无黑框启动（也可使用 `启动大肥鱼桌宠.bat`）。
 3. 悬停大肥鱼点击脚底 **`⚙ 控制台`** 或右下角系统托盘图标：
    - **外观与键鼠**：配置键盘/手柄映射、快捷键、冒火阈值与缩放；
@@ -133,6 +136,6 @@ npm install
 
 ## 📄 开源说明
 
-- 本项目代码遵循 MIT 协议开源，**绝不包含任何个人 API Key、房间号或本机路径**；所有用户密钥均仅保存于本机 `%APPDATA%\com.fatfish.pet\fatfish-config.json`。
+- 本项目代码遵循 MIT 协议开源。
 - `pet-assets/` 中的原版大肥鱼透明 WebM 动画、表情包与音效源自 [`PC2005-cloud/dsh-pet`](https://github.com/PC2005-cloud/dsh-pet)（MIT 协议）。
 - 本地进阶大肥鱼语音方案致谢 [`Esmerubphire/astrbot_plugin_feiyu_voice`](https://github.com/Esmerubphire/astrbot_plugin_feiyu_voice) 与 [`YinZilu/da-fei-yu-girl-voice-zh`](https://modelscope.cn/datasets/YinZilu/da-fei-yu-girl-voice-zh)（CC BY-NC 4.0）。
