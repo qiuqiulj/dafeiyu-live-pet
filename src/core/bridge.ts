@@ -3,10 +3,12 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   DEFAULT_CONFIG,
+  type AiReplyLog,
   type AppConfig,
   type AssetManifest,
   type InputPayload,
   type ReactionPayload,
+  type TtsPlayPayload,
 } from '../types';
 
 declare global {
@@ -98,6 +100,31 @@ export async function fetchObsClientCount(): Promise<number> {
   return 0;
 }
 
+export async function fetchGamepadConnected(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>('get_gamepad_connected');
+  }
+  return false;
+}
+
+export function subscribeGamepadState(onChange: (connected: boolean) => void): () => void {
+  if (!isTauriRuntime()) return () => {};
+  let unlisten: UnlistenFn | null = null;
+  let disposed = false;
+  void listen<{ connected: boolean }>('fatfish-gamepad-state', (ev) => {
+    onChange(Boolean(ev.payload?.connected));
+  })
+    .then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
+}
+
 export async function dispatchReaction(reaction: ReactionPayload): Promise<void> {
   if (isTauriRuntime()) {
     await invoke('trigger_reaction', { reaction });
@@ -108,6 +135,95 @@ export async function dispatchReaction(reaction: ReactionPayload): Promise<void>
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(reaction),
   });
+}
+
+export async function sendTestDanmaku(user: string, text: string, force = true): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('send_danmaku', { user, text, force });
+  }
+  const res = await fetch(`${getApiBaseUrl()}/api/danmaku`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user, text, force }),
+  });
+  const data = (await res.json()) as { status?: string; error?: string };
+  if (!res.ok) throw new Error(data.error || '请求失败');
+  return data.status || 'queued';
+}
+
+export async function fetchAiLogs(): Promise<AiReplyLog[]> {
+  if (isTauriRuntime()) {
+    return invoke<AiReplyLog[]>('get_ai_logs');
+  }
+  return [];
+}
+
+export async function clearAiHistory(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('clear_ai_history');
+  }
+}
+
+export async function triggerTestTts(text: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('test_tts', { text });
+  }
+}
+
+export function subscribeTtsPlay(onPlay: (payload: TtsPlayPayload) => void): () => void {
+  if (!isTauriRuntime()) return () => {};
+  let unlisten: UnlistenFn | null = null;
+  let disposed = false;
+  void listen<TtsPlayPayload>('fatfish-tts-play', (ev) => {
+    if (ev.payload) onPlay(ev.payload);
+  })
+    .then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
+}
+
+export function subscribeTtsStatus(
+  onStatus: (st: { ok: boolean; message: string }) => void
+): () => void {
+  if (!isTauriRuntime()) return () => {};
+  let unlisten: UnlistenFn | null = null;
+  let disposed = false;
+  void listen<{ ok: boolean; message: string }>('fatfish-tts-status', (ev) => {
+    if (ev.payload) onStatus(ev.payload);
+  })
+    .then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
+}
+
+export function subscribeAiLogs(onLog: (log: AiReplyLog) => void): () => void {
+  if (!isTauriRuntime()) return () => {};
+  let unlisten: UnlistenFn | null = null;
+  let disposed = false;
+  void listen<AiReplyLog>('fatfish-ai-log', (ev) => {
+    if (ev.payload) onLog(ev.payload);
+  })
+    .then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
 }
 
 export async function openSettingsPanel(): Promise<void> {
@@ -127,6 +243,57 @@ export async function getLiveCaptureVisible(): Promise<boolean> {
     return invoke<boolean>('get_live_capture_visible');
   }
   return false;
+}
+
+export async function openDouyinBridge(roomUrl?: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('open_douyin_bridge', { roomUrl: roomUrl ?? null });
+  }
+}
+
+export async function closeDouyinBridge(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('close_douyin_bridge');
+  }
+}
+
+export async function getDouyinBridgeOpen(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>('get_douyin_bridge_open');
+  }
+  return false;
+}
+
+export async function startFeiyuVoiceService(): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('start_feiyu_voice_service');
+  }
+  return '仅桌面端支持一键启动';
+}
+
+export async function checkFeiyuVoiceHealth(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>('check_feiyu_voice_health');
+  }
+  return false;
+}
+
+export function subscribeDouyinBridgeState(onChange: (open: boolean) => void): () => void {
+  if (!isTauriRuntime()) return () => {};
+  let unlisten: UnlistenFn | null = null;
+  let disposed = false;
+  void listen<{ open: boolean }>('fatfish-douyin-bridge-state', (ev) => {
+    onChange(Boolean(ev.payload?.open));
+  })
+    .then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
 }
 
 export function subscribeCaptureState(onChange: (visible: boolean) => void): () => void {

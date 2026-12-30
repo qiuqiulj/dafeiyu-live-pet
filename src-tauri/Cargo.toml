@@ -1,7 +1,7 @@
 [package]
 name = "fatfish-pet"
-version = "1.0.0"
-description = "大肥鱼键鼠映射桌宠 — 融合 dsh-pet 动画生活流、BongoCat 键鼠映射与 OBS 直播间接入"
+version = "3.0.0"
+description = "大肥鱼直播桌宠 3.0 — 键鼠/手柄映射、Q版握柄动画、抖音只读弹幕监听与 DeepSeek AI 同步语音"
 authors = ["FatFish Pet"]
 edition = "2021"
 
@@ -20,6 +20,7 @@ tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.6", features = ["fs", "cors"] }
 futures-util = "0.3"
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

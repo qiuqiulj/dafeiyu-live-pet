@@ -10,8 +10,10 @@ import {
   subscribeCursorProbe,
 } from '../core/bridge';
 import { usePetEngine } from '../core/petStateMachine';
+import { initDesktopTtsPlayer } from '../core/ttsPlayer';
 import LayeredKeymapRig from './LayeredKeymapRig.vue';
 import FieryTypingStage from './FieryTypingStage.vue';
+import GamepadHud from './GamepadHud.vue';
 import bundledBaseImg from '../assets/pose_idle.png';
 
 const props = defineProps<{
@@ -76,12 +78,33 @@ const slotLoop = ref<[boolean, boolean]>([false, false]);
 const menuOpen = ref(false);
 const menuPos = ref({ x: 0, y: 0 });
 const isHoveringPet = ref(false);
+const showHoverBar = ref(false);
+let hoverBarHideTimer: number | null = null;
 let pointerDownAt = 0;
+
+function keepHoverBarAlive() {
+  if (hoverBarHideTimer !== null) {
+    window.clearTimeout(hoverBarHideTimer);
+    hoverBarHideTimer = null;
+  }
+  showHoverBar.value = true;
+}
+
+function scheduleHoverBarHide(delayMs = 2800) {
+  if (hoverBarHideTimer !== null) return;
+  hoverBarHideTimer = window.setTimeout(() => {
+    hoverBarHideTimer = null;
+    if (!isHoveringPet.value) {
+      showHoverBar.value = false;
+    }
+  }, delayMs);
+}
 let pointerStart = { x: 0, y: 0 };
 let draggedDuringPress = false;
 let retryCount = 0;
 let lastDynamicIgnore: boolean | null = null;
 let unsubCursorProbe: (() => void) | null = null;
+let unsubTtsPlayer: (() => void) | null = null;
 
 // Compact offscreen canvas for <0.25ms razor-sharp 2px-resolution alpha hit testing
 const HIT_W = 230;
@@ -178,16 +201,17 @@ function testPixelHit(rx: number, ry: number): boolean {
   if (menuOpen.value && pointInEl(clientX, clientY, ctxMenuRef.value, 6)) {
     return true;
   }
-  if (isHoveringPet.value && pointInEl(clientX, clientY, hoverBarRef.value, 6)) {
+  if (showHoverBar.value && pointInEl(clientX, clientY, hoverBarRef.value, 8)) {
     return true;
   }
 
   if (showLayeredKeymap.value) {
     const els = layeredRigRef.value?.getHitElements() ?? [];
+    const rigMirrored = inputState.activeInputSource === 'gamepad' ? false : config.value.deskMirrored;
     for (const el of els) {
       if (
         el.complete &&
-        testElementAlpha(el, el.naturalWidth, el.naturalHeight, config.value.deskMirrored, clientX, clientY, winW, winH)
+        testElementAlpha(el, el.naturalWidth, el.naturalHeight, rigMirrored, clientX, clientY, winW, winH)
       ) {
         return true;
       }
@@ -357,16 +381,25 @@ onMounted(() => {
   }, 150);
 
   if (!props.isObs) {
+    unsubTtsPlayer = initDesktopTtsPlayer();
     window.addEventListener('blur', resetPointerState);
     window.addEventListener('pointerup', resetPointerState);
     unsubCursorProbe = subscribeCursorProbe(
       ({ rx, ry }) => {
         const hit = testPixelHit(rx, ry);
         isHoveringPet.value = hit;
+        if (hit) {
+          keepHoverBarAlive();
+        } else if (showHoverBar.value) {
+          scheduleHoverBarHide(2800);
+        }
         updateDynamicPassThrough(!hit);
       },
       () => {
         isHoveringPet.value = false;
+        if (showHoverBar.value) {
+          scheduleHoverBarHide(2800);
+        }
         pointerDownAt = 0;
         draggedDuringPress = false;
         lastDynamicIgnore = null;
@@ -379,6 +412,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  if (hoverBarHideTimer !== null) window.clearTimeout(hoverBarHideTimer);
   if (props.isCapture) {
     window.removeEventListener('resize', syncCaptureScale);
     captureResizeObs?.disconnect();
@@ -386,6 +420,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('blur', resetPointerState);
   window.removeEventListener('pointerup', resetPointerState);
   unsubCursorProbe?.();
+  unsubTtsPlayer?.();
 });
 
 function onSlotEnded(slot: 0 | 1) {
@@ -508,9 +543,21 @@ async function openControlPanel() {
       </span>
     </div>
 
-    <!-- Floating 大肥鱼 Meme & Speech Bubble -->
+    <!-- Floating 大肥鱼 Meme & AI Chat Speech Bubble (Works across ALL 3 forms!) -->
     <Transition name="bubble-pop">
-      <div v-if="bubble.visible" class="meme-bubble">
+      <div
+        v-if="bubble.visible"
+        class="meme-bubble"
+        :class="[
+          `style-${config.bubbleStyle || 'classic'}`,
+          {
+            'is-ai-reply': bubble.isAiReply,
+            'over-layered': showLayeredKeymap,
+            'over-fiery': showFieryTyping,
+          },
+        ]"
+        :style="{ '--bubble-font-size': `${config.bubbleFontSize || 19}px` }"
+      >
         <img
           v-if="memeImgUrl"
           :src="memeImgUrl"
@@ -568,6 +615,7 @@ async function openControlPanel() {
         :desk-mirrored="config.deskMirrored"
         :privacy-mode="config.privacyMode"
         :show-cps-badge="config.showCpsBadge"
+        :hide-badge="bubble.visible"
       />
     </div>
 
@@ -577,12 +625,24 @@ async function openControlPanel() {
         ref="fieryRigRef"
         :input="inputState"
         :show-cps-badge="config.showCpsBadge"
+        :hide-pill="bubble.visible"
       />
     </div>
 
-    <!-- Video Speed Mode Live Synced Mini Keyboard/Mouse HUD -->
+    <!-- Live Mini Gamepad Visualizer HUD (automatically appears when using a controller!) -->
+    <GamepadHud
+      v-if="state === 'keymap' && inputState.activeInputSource === 'gamepad'"
+      :input="inputState"
+      :style-mode="config.gamepadStyle || 'xbox'"
+    />
+
+    <!-- Video Speed Mode Live Synced Mini Keyboard/Mouse HUD (shown when typing on keyboard) -->
     <div
-      v-if="state === 'keymap' && config.keymapMode === 'video_speed'"
+      v-if="
+        state === 'keymap' &&
+        config.keymapMode === 'video_speed' &&
+        inputState.activeInputSource !== 'gamepad'
+      "
       class="video-keymap-hud"
     >
       <span class="hud-hand" :class="{ lit: inputState.leftPawDown }">👈 左手</span>
@@ -612,12 +672,12 @@ async function openControlPanel() {
       ⚡ {{ videoPlaybackRate.toFixed(2) }}x · {{ inputState.cps.toFixed(1) }} 次/秒
     </div>
 
-    <!-- Desktop Hover Quick Controls (only shown when hovering opaque pixels of 大肥鱼) -->
+    <!-- Desktop Hover Quick Controls (stays visible for 2.8s after leaving pet so it's effortless to click!) -->
     <div
       v-if="!isObs"
       ref="hoverBarRef"
       class="hover-bar"
-      :class="{ show: isHoveringPet }"
+      :class="{ show: showHoverBar }"
       @pointerdown.stop
     >
       <button
@@ -691,6 +751,11 @@ async function openControlPanel() {
 
 .capture-shell.is-capture :deep(.heat-pill.stage-3) {
   background: #4e120c !important;
+}
+
+.capture-shell.is-capture .meme-bubble {
+  background: #ffffff !important;
+  box-shadow: none !important;
 }
 
 .pet-stage {
@@ -965,7 +1030,7 @@ async function openControlPanel() {
   left: 50%;
   top: 8px;
   transform: translateX(-50%);
-  z-index: 20;
+  z-index: 32;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -973,34 +1038,130 @@ async function openControlPanel() {
   max-width: 240px;
   padding: 8px 12px;
   border-radius: 18px;
-  background: rgba(255, 255, 255, 0.94);
+  background: rgba(255, 255, 255, 0.96);
   border: 2px solid #59a6ff;
   box-shadow: 0 8px 24px rgba(15, 34, 72, 0.28);
   pointer-events: none;
 }
 
+/* Big, bold, high-contrast horizontal AI chat bubble: crystal clear even on phone stream corners in ALL 3 modes! */
+.meme-bubble.is-ai-reply {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  max-width: 444px;
+  min-width: 220px;
+  padding: 10px 15px 10px 11px;
+  border-radius: 18px;
+  border: 3px solid #38b6ff;
+  background: #ffffff;
+}
+
+.meme-bubble.is-ai-reply.over-layered {
+  top: 10px;
+}
+
+.meme-bubble.is-ai-reply.over-fiery {
+  top: 6px;
+  border-color: #ff8a24;
+}
+
+.meme-bubble.is-ai-reply .bubble-meme-img {
+  width: 48px;
+  height: 48px;
+  flex-shrink: 0;
+  border-radius: 10px;
+}
+
+.meme-bubble.is-ai-reply .bubble-text {
+  font-size: var(--bubble-font-size, 19px);
+  font-weight: 900;
+  line-height: 1.32;
+  letter-spacing: 0.2px;
+  text-align: left;
+  color: #0b1936;
+}
+
 .meme-bubble::after {
   content: '';
   position: absolute;
-  bottom: -8px;
+  bottom: -10px;
   left: 50%;
   transform: translateX(-50%);
-  border-left: 8px solid transparent;
-  border-right: 8px solid transparent;
-  border-top: 8px solid #59a6ff;
+  border-left: 10px solid transparent;
+  border-right: 10px solid transparent;
+  border-top: 10px solid #38b6ff;
+}
+
+.meme-bubble.over-fiery::after {
+  border-top-color: #ff8a24;
+}
+
+/* Theme 2: Deep Sea Neon Ocean (dark solid navy + cyan glow border + crisp white text) */
+.meme-bubble.style-neon_ocean {
+  background: #0d1c3c;
+  border-color: #5ae8ff;
+  box-shadow: 0 8px 24px rgba(8, 20, 48, 0.55);
+}
+.meme-bubble.style-neon_ocean .bubble-text {
+  color: #f0faff;
+}
+.meme-bubble.style-neon_ocean::after {
+  border-top-color: #5ae8ff;
+}
+
+/* Theme 3: Cream Cute (warm cream pastel + pink-coral rounded border + cocoa text) */
+.meme-bubble.style-cream_cute {
+  background: #fff9f2;
+  border-color: #ff9ec4;
+  border-radius: 24px;
+}
+.meme-bubble.style-cream_cute .bubble-text {
+  color: #4f2a3d;
+}
+.meme-bubble.style-cream_cute::after {
+  border-top-color: #ff9ec4;
+}
+
+/* Theme 4: Comic Pop (bold manga speech bubble with crisp dark outline & offset shadow) */
+.meme-bubble.style-comic_pop {
+  background: #fff8d6;
+  border: 3.5px solid #121826;
+  border-radius: 14px;
+  box-shadow: 5px 5px 0 #121826;
+}
+.meme-bubble.style-comic_pop .bubble-text {
+  color: #121826;
+}
+.meme-bubble.style-comic_pop::after {
+  border-top-color: #121826;
+}
+
+/* Theme 5: Minimal Dark Subtitle Bar (pro livestream subtitle card) */
+.meme-bubble.style-minimal_dark {
+  background: #141822;
+  border: 2px solid #88b8ff;
+  border-radius: 12px;
+}
+.meme-bubble.style-minimal_dark .bubble-text {
+  color: #ffffff;
+}
+.meme-bubble.style-minimal_dark::after {
+  border-top-color: #88b8ff;
 }
 
 .bubble-meme-img {
-  width: 78px;
-  height: 78px;
+  width: 72px;
+  height: 72px;
   object-fit: contain;
   border-radius: 10px;
 }
 
 .bubble-text {
-  font-size: 13px;
+  font-size: 16px;
+  font-weight: 800;
   line-height: 1.35;
-  color: #19325e;
+  color: #102448;
   text-align: center;
   word-break: break-word;
 }
@@ -1035,7 +1196,7 @@ async function openControlPanel() {
 .hover-bar {
   position: absolute;
   left: 50%;
-  bottom: 42px;
+  bottom: 50px;
   transform: translateX(-50%);
   z-index: 28;
   display: flex;
@@ -1044,7 +1205,7 @@ async function openControlPanel() {
   padding-top: 8px;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 150ms ease;
+  transition: opacity 180ms ease;
 }
 
 .hover-bar.show {

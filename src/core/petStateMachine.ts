@@ -15,6 +15,7 @@ import {
   type AppConfig,
   type AssetManifest,
   type BubbleState,
+  type GamepadStyle,
   type InputPayload,
   type PetModeState,
   type ReactionPayload,
@@ -37,7 +38,15 @@ export interface FloatingKeyParticle {
 }
 
 export interface LiveInputVisualState {
+  activeInputSource: 'keyboard' | 'gamepad';
   activeSlots: Record<number, boolean>;
+  activePadButtons: Record<string, boolean>;
+  padLx: number;
+  padLy: number;
+  padRx: number;
+  padRy: number;
+  padLt: number;
+  padRt: number;
   lastSlot: number | null;
   lastKeyZone: 'left' | 'mid' | 'right' | 'space';
   lastLabel: string;
@@ -56,6 +65,68 @@ export interface LiveInputVisualState {
   typingHeat: number;
   heatStage: 0 | 1 | 2 | 3;
   tapPulse: number;
+}
+
+const PAD_LABEL_MAP: Record<GamepadStyle, Record<string, string>> = {
+  xbox: {
+    a: 'A',
+    b: 'B',
+    x: 'X',
+    y: 'Y',
+    lb: 'LB',
+    rb: 'RB',
+    lt: 'LT',
+    rt: 'RT',
+    l3: 'L3',
+    r3: 'R3',
+    back: 'VIEW',
+    start: 'MENU',
+    dpad_up: '↑',
+    dpad_down: '↓',
+    dpad_left: '←',
+    dpad_right: '→',
+  },
+  ps: {
+    a: '✕',
+    b: '○',
+    x: '□',
+    y: '△',
+    lb: 'L1',
+    rb: 'R1',
+    lt: 'L2',
+    rt: 'R2',
+    l3: 'L3',
+    r3: 'R3',
+    back: 'SHARE',
+    start: 'OPT',
+    dpad_up: '↑',
+    dpad_down: '↓',
+    dpad_left: '←',
+    dpad_right: '→',
+  },
+  switch: {
+    a: 'B',
+    b: 'A',
+    x: 'Y',
+    y: 'X',
+    lb: 'L',
+    rb: 'R',
+    lt: 'ZL',
+    rt: 'ZR',
+    l3: 'LS',
+    r3: 'RS',
+    back: '−',
+    start: '+',
+    dpad_up: '↑',
+    dpad_down: '↓',
+    dpad_left: '←',
+    dpad_right: '→',
+  },
+};
+
+export function formatPadButtonLabel(buttonId: string | undefined, style: GamepadStyle): string {
+  if (!buttonId) return '🎮';
+  return PAD_LABEL_MAP[style]?.[buttonId] ?? buttonId.toUpperCase();
 }
 
 function pickRandom<T>(arr: T[], avoid?: T): T {
@@ -88,10 +159,19 @@ export function usePetEngine(isObs: boolean) {
     visible: false,
     meme: undefined,
     text: undefined,
+    isAiReply: false,
   });
 
   const inputState = reactive<LiveInputVisualState>({
+    activeInputSource: 'keyboard',
     activeSlots: {},
+    activePadButtons: {},
+    padLx: 0,
+    padLy: 0,
+    padRx: 0,
+    padRy: 0,
+    padLt: 0,
+    padRt: 0,
     lastSlot: null,
     lastKeyZone: 'left',
     lastLabel: '',
@@ -228,14 +308,16 @@ export function usePetEngine(isObs: boolean) {
     return availableWebmSet.value.size === 0 || availableWebmSet.value.has(name);
   }
 
-  function showBubble(opts: { meme?: string; text?: string; durationMs?: number }) {
+  function showBubble(opts: { meme?: string; text?: string; durationMs?: number; isAiReply?: boolean }) {
     if (bubbleTimer !== null) window.clearTimeout(bubbleTimer);
     bubble.meme = opts.meme;
     bubble.text = opts.text;
+    bubble.isAiReply = Boolean(opts.isAiReply);
     bubble.visible = Boolean(opts.meme || opts.text);
     const duration = opts.durationMs ?? 4500;
     bubbleTimer = window.setTimeout(() => {
       bubble.visible = false;
+      bubble.isAiReply = false;
     }, duration);
   }
 
@@ -337,6 +419,15 @@ export function usePetEngine(isObs: boolean) {
     for (const k of Object.keys(inputState.activeSlots)) {
       delete inputState.activeSlots[Number(k)];
     }
+    for (const k of Object.keys(inputState.activePadButtons)) {
+      delete inputState.activePadButtons[k];
+    }
+    inputState.padLx = 0;
+    inputState.padLy = 0;
+    inputState.padRx = 0;
+    inputState.padRy = 0;
+    inputState.padLt = 0;
+    inputState.padRt = 0;
     inputState.recentKeyVisible = false;
     inputState.leftPawDown = false;
     inputState.rightPawDown = false;
@@ -388,11 +479,123 @@ export function usePetEngine(isObs: boolean) {
     }
 
     const isKey = payload.kind === 'key_down' || payload.kind === 'key_up';
+    const isPadBtn = payload.kind === 'pad_down' || payload.kind === 'pad_up';
+    const isPadAxis = payload.kind === 'pad_axis';
     const isMouseBtn = payload.kind === 'mouse_down' || payload.kind === 'mouse_up';
     const isWheel = payload.kind === 'mouse_wheel';
     const isMove = payload.kind === 'mouse_move';
 
-    // ONLY keyboard input enters or holds typing keymap state (in both modes).
+    // Handle Gamepad input (buttons + analog sticks/triggers)
+    if (isPadBtn || isPadAxis) {
+      if (!config.value.gamepadEnabled) return;
+
+      if (typeof payload.lx === 'number') inputState.padLx = payload.lx;
+      if (typeof payload.ly === 'number') inputState.padLy = payload.ly;
+      if (typeof payload.rx === 'number') inputState.padRx = payload.rx;
+      if (typeof payload.ry === 'number') inputState.padRy = payload.ry;
+      if (typeof payload.lt === 'number') inputState.padLt = payload.lt;
+      if (typeof payload.rt === 'number') inputState.padRt = payload.rt;
+
+      if (isPadAxis) {
+        const leftStickMoved = Math.hypot(inputState.padLx, inputState.padLy) >= 0.25;
+        const rightStickMoved = Math.hypot(inputState.padRx, inputState.padRy) >= 0.25;
+        if (!leftStickMoved && !rightStickMoved) {
+          return;
+        }
+        inputState.activeInputSource = 'gamepad';
+        if (state.value !== 'keymap') {
+          stopMoveNudge();
+          state.value = 'keymap';
+          isMirrored.value = false;
+          tapTimestamps = [];
+          smoothedCps = 0;
+          inputState.cps = 0;
+          inputState.typingHeat = 0;
+          inputState.heatStage = 0;
+        }
+        resetIdleReturnTimer();
+        if (leftStickMoved) {
+          inputState.leftPawDown = true;
+          if (leftPawReleaseTimer !== null) window.clearTimeout(leftPawReleaseTimer);
+          leftPawReleaseTimer = window.setTimeout(() => {
+            inputState.leftPawDown = false;
+          }, 160);
+        }
+        if (rightStickMoved) {
+          inputState.rightHandOnMouse = false;
+          inputState.rightPawDown = true;
+          if (rightPawReleaseTimer !== null) window.clearTimeout(rightPawReleaseTimer);
+          rightPawReleaseTimer = window.setTimeout(() => {
+            inputState.rightPawDown = false;
+          }, 160);
+        }
+        return;
+      }
+
+      // Ignore lone pad_up when already idle
+      if (payload.kind === 'pad_up' && state.value !== 'keymap') {
+        return;
+      }
+
+      const btnId = payload.button ?? '';
+      const slot = payload.slot ?? 0;
+      if (payload.kind === 'pad_down') {
+        inputState.activeInputSource = 'gamepad';
+        if (state.value !== 'keymap') {
+          stopMoveNudge();
+          state.value = 'keymap';
+          isMirrored.value = false;
+          tapTimestamps = [];
+          smoothedCps = 0;
+          inputState.cps = 0;
+          inputState.typingHeat = 0;
+          inputState.heatStage = 0;
+        }
+        resetIdleReturnTimer();
+        recordTap();
+        if (btnId) inputState.activePadButtons[btnId] = true;
+        inputState.activeSlots[slot] = true;
+        inputState.lastSlot = slot;
+        const hand = payload.hand ?? 'right';
+        inputState.lastKeyZone = classifyKeyZone(slot, hand);
+        const displayLabel = config.value.privacyMode
+          ? PRIVACY_SYMBOLS[inputState.tapPulse % PRIVACY_SYMBOLS.length]
+          : formatPadButtonLabel(btnId, config.value.gamepadStyle || 'xbox');
+        inputState.lastLabel = displayLabel;
+        inputState.recentKeyVisible = true;
+        spawnFloatingKey(displayLabel, hand, slot);
+        if (recentKeyTimer !== null) window.clearTimeout(recentKeyTimer);
+        recentKeyTimer = window.setTimeout(() => {
+          inputState.recentKeyVisible = false;
+        }, 650);
+
+        if (hand === 'left' || hand === 'both') {
+          inputState.leftPawDown = true;
+          if (leftPawReleaseTimer !== null) window.clearTimeout(leftPawReleaseTimer);
+          leftPawReleaseTimer = window.setTimeout(() => {
+            inputState.leftPawDown = false;
+          }, 150);
+        }
+        if (hand === 'right' || hand === 'both') {
+          inputState.rightHandOnMouse = false;
+          inputState.rightPawDown = true;
+          if (rightPawReleaseTimer !== null) window.clearTimeout(rightPawReleaseTimer);
+          rightPawReleaseTimer = window.setTimeout(() => {
+            inputState.rightPawDown = false;
+          }, 150);
+        }
+      } else {
+        if (btnId) delete inputState.activePadButtons[btnId];
+        delete inputState.activeSlots[slot];
+      }
+
+      if (config.value.keymapMode === 'video_speed') {
+        videoPlaybackRate.value = Math.min(2.2, Math.max(0.95, 1.0 + inputState.cps * 0.16));
+      }
+      return;
+    }
+
+    // ONLY keyboard (or gamepad above) enters or holds typing keymap state.
     // Clicking, scrolling, or moving the mouse NEVER switches away from daily idle form!
     if (!isKey) {
       if (config.value.keymapMode !== 'layered' || state.value !== 'keymap') {
@@ -430,6 +633,7 @@ export function usePetEngine(isObs: boolean) {
 
     // Enter or stay in keymap mode strictly on keyboard key_down
     if (payload.kind === 'key_down') {
+      inputState.activeInputSource = 'keyboard';
       if (state.value !== 'keymap') {
         stopMoveNudge();
         state.value = 'keymap';
@@ -580,6 +784,38 @@ export function usePetEngine(isObs: boolean) {
       } else {
         popRandomMeme(reaction.durationMs ?? 4500);
       }
+      return;
+    }
+
+    // Strict TTS-synchronized AI reply bubble lifecycle (opens on voice start, closes on voice end!)
+    if (reaction.kind === 'bubble_show') {
+      showBubble({
+        meme: reaction.meme,
+        text: reaction.text,
+        durationMs: reaction.durationMs ?? 22000,
+        isAiReply: true,
+      });
+      return;
+    }
+
+    if (reaction.kind === 'bubble_hide') {
+      if (bubbleTimer !== null) {
+        window.clearTimeout(bubbleTimer);
+        bubbleTimer = null;
+      }
+      bubble.visible = false;
+      bubble.isAiReply = false;
+      return;
+    }
+
+    // AI Danmaku reply (silent mode fallback): pop up bubble without interrupting keyboard/gamepad poses
+    if (reaction.kind === 'danmaku' && !reaction.animation) {
+      showBubble({
+        meme: reaction.meme,
+        text: reaction.text,
+        durationMs: reaction.durationMs ?? 6500,
+        isAiReply: true,
+      });
       return;
     }
 

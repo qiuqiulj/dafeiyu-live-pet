@@ -2,13 +2,17 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import type { LiveInputVisualState } from '../core/petStateMachine';
 
-// Strictly 100% genuine artist-drawn anatomically clean poses (6 full poses + clean eye overlay)
+// Strictly 100% genuine artist-drawn anatomically clean poses (6 keyboard/mouse poses + 4 gamepad poses + clean eye overlay)
 import poseIdle from '../assets/pose_idle.png';
 import poseKbLeft from '../assets/pose_left.png';
 import poseKbRight from '../assets/pose_kb_right.png';
 import poseKbBoth from '../assets/pose_kb_both.png';
 import poseMouse from '../assets/pose_right.png';
 import poseLeftMouse from '../assets/pose_both.png';
+import padIdle from '../assets/pad_idle.png';
+import padLeft from '../assets/pad_left.png';
+import padRight from '../assets/pad_right.png';
+import padBoth from '../assets/pad_both.png';
 import eyesHappyClean from '../assets/eyes_happy_clean.png';
 
 const props = defineProps<{
@@ -18,9 +22,20 @@ const props = defineProps<{
   deskMirrored: boolean;
   privacyMode: boolean;
   showCpsBadge: boolean;
+  hideBadge?: boolean;
 }>();
 
-type PoseKey = 'idle' | 'kb_left' | 'kb_right' | 'kb_both' | 'mouse' | 'left_mouse';
+type PoseKey =
+  | 'idle'
+  | 'kb_left'
+  | 'kb_right'
+  | 'kb_both'
+  | 'mouse'
+  | 'left_mouse'
+  | 'pad_idle'
+  | 'pad_left'
+  | 'pad_right'
+  | 'pad_both';
 
 const POSES: Array<{ key: PoseKey; src: string; alt: string }> = [
   { key: 'idle', src: poseIdle, alt: '大肥鱼待机' },
@@ -29,6 +44,10 @@ const POSES: Array<{ key: PoseKey; src: string; alt: string }> = [
   { key: 'kb_both', src: poseKbBoth, alt: '大肥鱼双手同时敲键盘' },
   { key: 'mouse', src: poseMouse, alt: '大肥鱼右手点鼠标' },
   { key: 'left_mouse', src: poseLeftMouse, alt: '大肥鱼左手键盘右手鼠标' },
+  { key: 'pad_idle', src: padIdle, alt: '大肥鱼双手握柄待机' },
+  { key: 'pad_left', src: padLeft, alt: '大肥鱼左手操控摇杆与十字键' },
+  { key: 'pad_right', src: padRight, alt: '大肥鱼右手按压手柄功能键' },
+  { key: 'pad_both', src: padBoth, alt: '大肥鱼双手激战手柄' },
 ];
 
 const imgRefs = ref<Record<string, HTMLImageElement | null>>({});
@@ -69,7 +88,55 @@ onBeforeUnmount(() => {
   if (blinkReleaseTimer !== null) window.clearTimeout(blinkReleaseTimer);
 });
 
+const isGamepadMode = computed(() => props.input.activeInputSource === 'gamepad');
+
+const padLeftActive = computed(() => {
+  const b = props.input.activePadButtons;
+  return (
+    props.input.leftPawDown ||
+    Boolean(b.dpad_up || b.dpad_down || b.dpad_left || b.dpad_right || b.lb || b.lt || b.l3 || b.back) ||
+    props.input.padLt >= 0.16 ||
+    Math.hypot(props.input.padLx, props.input.padLy) >= 0.22
+  );
+});
+
+const padRightActive = computed(() => {
+  const b = props.input.activePadButtons;
+  return (
+    props.input.rightPawDown ||
+    Boolean(b.a || b.b || b.x || b.y || b.rb || b.rt || b.r3 || b.start) ||
+    props.input.padRt >= 0.16 ||
+    Math.hypot(props.input.padRx, props.input.padRy) >= 0.22
+  );
+});
+
+const padShoulderLeft = computed(
+  () => Boolean(props.input.activePadButtons.lb || props.input.activePadButtons.lt) || props.input.padLt >= 0.16
+);
+const padShoulderRight = computed(
+  () => Boolean(props.input.activePadButtons.rb || props.input.activePadButtons.rt) || props.input.padRt >= 0.16
+);
+
+const activeFaceColor = computed<string | null>(() => {
+  const b = props.input.activePadButtons;
+  if (b.a) return '#58f29e';
+  if (b.b) return '#ff7b82';
+  if (b.x) return '#5ce4ff';
+  if (b.y) return '#ffe066';
+  if (b.r3 || Math.hypot(props.input.padRx, props.input.padRy) >= 0.22) return '#74ebff';
+  return null;
+});
+
 const activePose = computed<PoseKey>(() => {
+  if (isGamepadMode.value) {
+    const l = padLeftActive.value;
+    const r = padRightActive.value;
+    if ((l && r) || ((l || r) && props.input.cps >= 6.5)) return 'pad_both';
+    if (l) return 'pad_left';
+    if (r) return 'pad_right';
+    return 'pad_idle';
+  }
+
   const leftKbDown = props.input.leftPawDown;
   const rightKbDown = props.input.rightPawDown;
   const mouseActive =
@@ -91,12 +158,34 @@ const activePose = computed<PoseKey>(() => {
   return 'idle';
 });
 
-const showClosedEyes = computed(() => props.input.cps >= 6.0 || isBlinking.value);
+const showClosedEyes = computed(
+  () => !isGamepadMode.value && (props.input.cps >= 6.0 || isBlinking.value)
+);
 
-// Smooth whole-character breathing & soft tap bounce (100% solid one-piece, optional horizontal desk mirror)
+// Smooth whole-character breathing, soft tap bounce, and live analog-stick body lean in gamepad mode
 const wholePuppetStyle = computed(() => {
   const t = breathPhase.value;
   const breatheScaleY = 1 + Math.sin(t * 2.3) * 0.009;
+  if (isGamepadMode.value) {
+    const lx = props.input.padLx;
+    const ly = props.input.padLy;
+    const rx = props.input.padRx;
+    const ry = props.input.padRy;
+    // Gentle, damped analog-stick lean with zero abrupt left-right snapping
+    const leanX = Math.max(-5, Math.min(5, lx * 4.2 + rx * 1.6));
+    const triggerKick = padShoulderLeft.value || padShoulderRight.value ? -1.8 : 0;
+    const pressDip =
+      activePose.value === 'pad_both'
+        ? 2.2
+        : activePose.value === 'pad_idle'
+          ? 0
+          : 1.2;
+    const leanY = Math.max(-3, Math.min(4.5, ly * 2.2 + ry * 1.0 + pressDip + triggerKick));
+    const tiltDeg = Math.max(-2.6, Math.min(2.6, lx * 2.4 + (props.input.padRt - props.input.padLt) * 1.4));
+    return {
+      transform: `translate(${leanX.toFixed(2)}px, ${leanY.toFixed(2)}px) rotate(${tiltDeg.toFixed(2)}deg) scaleY(${breatheScaleY.toFixed(4)})`,
+    };
+  }
   const tapDip =
     activePose.value === 'idle'
       ? 0
@@ -241,55 +330,109 @@ defineExpose({ getHitElements });
           </radialGradient>
         </defs>
 
-        <g v-for="k in pressedKeys" :key="k.slot" filter="url(#cyanBloom)">
-          <polygon
-            :points="k.points"
-            :fill="k.slot === 28 ? 'rgba(255, 224, 92, 0.84)' : 'rgba(84, 238, 255, 0.86)'"
-            stroke="#ffffff"
-            stroke-width="1.5"
-          />
+        <g v-if="!isGamepadMode">
+          <g v-for="k in pressedKeys" :key="k.slot" filter="url(#cyanBloom)">
+            <polygon
+              :points="k.points"
+              :fill="k.slot === 28 ? 'rgba(255, 224, 92, 0.84)' : 'rgba(84, 238, 255, 0.86)'"
+              stroke="#ffffff"
+              stroke-width="1.5"
+            />
+            <circle
+              :cx="k.cx"
+              :cy="k.cy"
+              r="13"
+              fill="none"
+              stroke="#7df4ff"
+              stroke-width="1.8"
+              opacity="0.82"
+            />
+          </g>
+
           <circle
-            :cx="k.cx"
-            :cy="k.cy"
-            r="13"
-            fill="none"
-            stroke="#7df4ff"
-            stroke-width="1.8"
-            opacity="0.82"
+            v-if="input.rightHandOnMouse"
+            :cx="mouseGlowPos.x"
+            :cy="mouseGlowPos.y"
+            r="18"
+            fill="url(#mouseCursorHalo)"
+          />
+
+          <g v-if="input.mouseLeftDown" filter="url(#cyanBloom)">
+            <ellipse cx="312" cy="410" rx="13" ry="9" fill="rgba(84, 240, 255, 0.82)" stroke="#ffffff" stroke-width="1.5" />
+            <circle cx="312" cy="410" r="22" fill="none" stroke="#6ceeff" stroke-width="2" opacity="0.8" />
+          </g>
+
+          <g v-if="input.mouseRightDown" filter="url(#cyanBloom)">
+            <ellipse cx="337" cy="415" rx="13" ry="9" fill="rgba(255, 148, 224, 0.84)" stroke="#ffffff" stroke-width="1.5" />
+            <circle cx="337" cy="415" r="22" fill="none" stroke="#ff9ee4" stroke-width="2" opacity="0.8" />
+          </g>
+
+          <ellipse
+            v-if="input.mouseMiddleDown || input.wheelDir !== 0"
+            cx="316"
+            cy="417"
+            rx="6"
+            ry="9"
+            fill="rgba(255, 226, 98, 0.9)"
+            filter="url(#cyanBloom)"
           />
         </g>
 
-        <circle
-          v-if="input.rightHandOnMouse"
-          :cx="mouseGlowPos.x"
-          :cy="mouseGlowPos.y"
-          r="18"
-          fill="url(#mouseCursorHalo)"
-        />
+        <!-- Live Gamepad Action Glows directly on her held blue-and-white controller -->
+        <g v-else>
+          <g v-if="padLeftActive" filter="url(#cyanBloom)">
+            <circle
+              :cx="192 + input.padLx * 8"
+              :cy="374 + input.padLy * 7"
+              r="11"
+              fill="rgba(92, 236, 255, 0.52)"
+              stroke="#ffffff"
+              stroke-width="1.4"
+            />
+            <circle
+              :cx="192 + input.padLx * 8"
+              :cy="374 + input.padLy * 7"
+              r="19"
+              fill="none"
+              stroke="#76f2ff"
+              stroke-width="1.8"
+              opacity="0.72"
+            />
+          </g>
 
-        <g v-if="input.mouseLeftDown" filter="url(#cyanBloom)">
-          <ellipse cx="312" cy="410" rx="13" ry="9" fill="rgba(84, 240, 255, 0.82)" stroke="#ffffff" stroke-width="1.5" />
-          <circle cx="312" cy="410" r="22" fill="none" stroke="#6ceeff" stroke-width="2" opacity="0.8" />
+          <g v-if="padRightActive && activeFaceColor" filter="url(#cyanBloom)">
+            <circle
+              :cx="252 + input.padRx * 7"
+              :cy="370 + input.padRy * 6"
+              r="11"
+              :fill="activeFaceColor"
+              fill-opacity="0.62"
+              stroke="#ffffff"
+              stroke-width="1.5"
+            />
+            <circle
+              :cx="252 + input.padRx * 7"
+              :cy="370 + input.padRy * 6"
+              r="19"
+              fill="none"
+              :stroke="activeFaceColor"
+              stroke-width="2"
+              opacity="0.78"
+            />
+          </g>
+
+          <!-- Shoulder trigger sparks (LB/LT on left, RB/RT on right) -->
+          <g v-if="padShoulderLeft" filter="url(#cyanBloom)">
+            <path d="M170 344 L179 332 M182 340 L187 328 M193 343 L196 333" stroke="#74f2ff" stroke-width="2.6" stroke-linecap="round" />
+          </g>
+          <g v-if="padShoulderRight" filter="url(#cyanBloom)">
+            <path d="M276 344 L267 332 M264 340 L259 328 M253 343 L250 333" stroke="#ffe066" stroke-width="2.6" stroke-linecap="round" />
+          </g>
         </g>
-
-        <g v-if="input.mouseRightDown" filter="url(#cyanBloom)">
-          <ellipse cx="337" cy="415" rx="13" ry="9" fill="rgba(255, 148, 224, 0.84)" stroke="#ffffff" stroke-width="1.5" />
-          <circle cx="337" cy="415" r="22" fill="none" stroke="#ff9ee4" stroke-width="2" opacity="0.8" />
-        </g>
-
-        <ellipse
-          v-if="input.mouseMiddleDown || input.wheelDir !== 0"
-          cx="316"
-          cy="417"
-          rx="6"
-          ry="9"
-          fill="rgba(255, 226, 98, 0.9)"
-          filter="url(#cyanBloom)"
-        />
       </svg>
     </div>
 
-    <div v-if="showCpsBadge && (input.cps > 0 || input.combo > 0)" class="cps-badge">
+    <div v-if="showCpsBadge && !hideBadge && (input.cps > 0 || input.combo > 0)" class="cps-badge">
       <span class="cps-dot" />
       <span class="cps-val">{{ input.cps.toFixed(1) }}</span>
       <span class="cps-unit">次/秒</span>

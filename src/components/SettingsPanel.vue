@@ -2,31 +2,46 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   buildAssetUrl,
+  checkFeiyuVoiceHealth,
+  clearAiHistory,
+  closeDouyinBridge,
   dispatchReaction,
+  fetchAiLogs,
   fetchAssetsManifest,
   fetchConfig,
-  fetchObsClientCount,
+  fetchGamepadConnected,
+  getDouyinBridgeOpen,
   getLiveCaptureVisible,
+  openDouyinBridge,
   persistConfig,
+  sendTestDanmaku,
   setLiveCaptureVisible,
+  startFeiyuVoiceService,
+  subscribeAiLogs,
   subscribeCaptureState,
+  subscribeDouyinBridgeState,
+  subscribeGamepadState,
   subscribeRuntimeEvents,
+  subscribeTtsStatus,
+  triggerTestTts,
 } from '../core/bridge';
-import {
-  LIFE_CATEGORIES,
-  LIVE_REACTION_PRESETS,
-  MEME_CATALOG,
-} from '../data/dshCatalog';
+import { formatPadButtonLabel } from '../core/petStateMachine';
+import { listLocalChineseVoices } from '../core/ttsPlayer';
+import { LIFE_CATEGORIES, MEME_CATALOG } from '../data/dshCatalog';
 import {
   DEFAULT_CONFIG,
+  type AiReplyLog,
   type AppConfig,
   type AssetManifest,
+  type BubbleStyle,
+  type GamepadStyle,
   type InputPayload,
-  type ReactionPayload,
+  type TtsProvider,
 } from '../types';
 import bundledLogo from '../assets/logo.png';
 
-const activeTab = ref<'general' | 'obs' | 'animations' | 'memes'>('general');
+const activeTab = ref<'general' | 'live' | 'ai' | 'gallery'>('general');
+const galleryView = ref<'animations' | 'memes'>('animations');
 const config = ref<AppConfig>({ ...DEFAULT_CONFIG });
 const manifest = ref<AssetManifest>({
   webm: [],
@@ -35,27 +50,49 @@ const manifest = ref<AssetManifest>({
   obsUrl: 'http://127.0.0.1:19800/obs',
   assetsBaseUrl: 'http://127.0.0.1:19800/assets',
 });
-const obsClients = ref(0);
+
+const gamepadConnected = ref(false);
 const captureWindowOpen = ref(false);
-const lastInputSummary = ref('等待键盘或鼠标输入...');
-
-const CAPTURE_BG_OPTIONS = [
-  { key: 'green' as const, label: '🟢 绿幕 #00FF00（推荐）', hex: '#00FF00' },
-  { key: 'magenta' as const, label: '🟣 品红 #FF00FF（备选）', hex: '#FF00FF' },
-  { key: 'blue' as const, label: '🔵 蓝幕 #0047BB', hex: '#0047BB' },
-  { key: 'black' as const, label: '⚫ 纯黑 #000000', hex: '#000000' },
-];
-
-async function toggleCaptureWindow() {
-  const next = !captureWindowOpen.value;
-  captureWindowOpen.value = next;
-  await setLiveCaptureVisible(next);
-}
+const douyinBridgeOpen = ref(false);
+const lastInputSummary = ref('等待键盘、鼠标或手柄输入...');
 const liveCps = ref(0);
-const copiedToast = ref('');
+const toastMsg = ref('');
 const animSearch = ref('');
 const selectedCat = ref('全部');
 const recordingShortcut = ref(false);
+const showApiKey = ref(false);
+const showTtsKey = ref(false);
+const testDanmakuUser = ref('路过老铁');
+const testDanmakuText = ref('大肥鱼，主播这波操作怎么样？');
+const sendingTestDanmaku = ref(false);
+const aiLogs = ref<AiReplyLog[]>([]);
+const ttsStatusMsg = ref('');
+const localVoices = ref<string[]>([]);
+const feiyuVoiceReady = ref(false);
+const feiyuVoiceStarting = ref(false);
+let feiyuPollTimer: number | null = null;
+
+const BUBBLE_STYLE_OPTIONS: Array<{ key: BubbleStyle; label: string }> = [
+  { key: 'classic', label: '🌊 经典白底蓝边' },
+  { key: 'neon_ocean', label: '🌌 深海霓虹' },
+  { key: 'cream_cute', label: '🍮 奶油软萌' },
+  { key: 'comic_pop', label: '💥 漫画撞色' },
+  { key: 'minimal_dark', label: '🎬 极简黑底字幕' },
+];
+
+const CAPTURE_BG_OPTIONS = [
+  { key: 'green' as const, label: '绿幕 #00FF00（推荐）', hex: '#00FF00' },
+  { key: 'magenta' as const, label: '品红 #FF00FF', hex: '#FF00FF' },
+  { key: 'blue' as const, label: '蓝幕 #0047BB', hex: '#0047BB' },
+  { key: 'black' as const, label: '纯黑 #000000', hex: '#000000' },
+];
+
+function flashToast(msg: string, ms = 2400) {
+  toastMsg.value = msg;
+  window.setTimeout(() => {
+    if (toastMsg.value === msg) toastMsg.value = '';
+  }, ms);
+}
 
 const thresholds = computed<[number, number, number]>(() => {
   const t = config.value.heatThresholds;
@@ -82,7 +119,6 @@ function formatKeyEventToShortcut(ev: KeyboardEvent): string | null {
   else if (/^[a-zA-Z0-9]$/.test(key)) main = key.toUpperCase();
   else return null;
 
-  // Require at least one modifier for normal letters/digits so typing doesn't accidentally toggle!
   if (parts.length === 0 && !main.startsWith('F')) {
     parts.push('Ctrl');
   }
@@ -102,16 +138,12 @@ async function onShortcutKeyDown(ev: KeyboardEvent) {
   if (!formatted) return;
   recordingShortcut.value = false;
   await updateConfig({ toggleShortcut: formatted });
-  copiedToast.value = `切换形态快捷键已更新为 ${formatted}`;
-  window.setTimeout(() => {
-    copiedToast.value = '';
-  }, 2200);
+  flashToast(`切换快捷键已更新为 ${formatted}`);
 }
 
 async function updateThreshold(idx: 0 | 1 | 2, val: number) {
   const next: [number, number, number] = [...thresholds.value];
   next[idx] = Number(val.toFixed(1));
-  // Enforce strict ascending order with >= 0.5 gap
   if (idx === 0) {
     if (next[1] <= next[0] + 0.5) next[1] = Number((next[0] + 0.5).toFixed(1));
     if (next[2] <= next[1] + 0.5) next[2] = Number((next[1] + 0.5).toFixed(1));
@@ -129,12 +161,147 @@ async function resetThresholds() {
   await updateConfig({ heatThresholds: [3.0, 7.0, 12.5] });
 }
 
-let tapTimes: number[] = [];
-let cpsTimer: number | null = null;
-let unsub: (() => void) | null = null;
-let unsubCapture: (() => void) | null = null;
+async function updateConfig(patch: Partial<AppConfig>) {
+  const next: AppConfig = { ...config.value, ...patch };
+  config.value = next;
+  await persistConfig(next);
+}
 
-const logoUrl = computed(() => bundledLogo);
+async function saveCurrentConfig() {
+  const next: AppConfig = {
+    ...config.value,
+    douyinRoomUrl: (config.value.douyinRoomUrl || '').trim(),
+    aiApiKey: (config.value.aiApiKey || '').trim(),
+    aiModel: (config.value.aiModel || '').trim() || 'deepseek-chat',
+    aiBaseUrl: (config.value.aiBaseUrl || '').trim() || 'https://api.deepseek.com/chat/completions',
+    ttsGptsovitsUrl: (config.value.ttsGptsovitsUrl || '').trim() || 'http://127.0.0.1:9880/tts',
+    ttsRefAudio: (config.value.ttsRefAudio || '').trim(),
+    ttsRefText: (config.value.ttsRefText || '').trim(),
+    ttsApiUrl: (config.value.ttsApiUrl || '').trim() || 'https://api.siliconflow.cn/v1/audio/speech',
+    ttsApiKey: (config.value.ttsApiKey || '').trim(),
+    ttsApiModel: (config.value.ttsApiModel || '').trim() || 'FunAudioLLM/CosyVoice2-0.5B',
+    ttsApiVoice: (config.value.ttsApiVoice || '').trim(),
+  };
+  config.value = next;
+  await persistConfig(next);
+}
+
+async function toggleCaptureWindow() {
+  const next = !captureWindowOpen.value;
+  captureWindowOpen.value = next;
+  await setLiveCaptureVisible(next);
+}
+
+async function toggleDouyinBridge() {
+  if (douyinBridgeOpen.value) {
+    await closeDouyinBridge();
+    douyinBridgeOpen.value = false;
+    return;
+  }
+  await saveCurrentConfig();
+  try {
+    await openDouyinBridge(config.value.douyinRoomUrl);
+    douyinBridgeOpen.value = true;
+    flashToast('已启动抖音只读弹幕监听窗（自动静音）', 2800);
+  } catch (err) {
+    flashToast(err instanceof Error ? err.message : String(err), 3200);
+  }
+}
+
+async function handleSendTestDanmaku() {
+  if (!testDanmakuText.value.trim()) return;
+  await saveCurrentConfig();
+  sendingTestDanmaku.value = true;
+  try {
+    await sendTestDanmaku(testDanmakuUser.value.trim() || '路过老铁', testDanmakuText.value.trim(), true);
+    flashToast('已发给大肥鱼思考回复，马上同步弹气泡与语音~');
+  } catch (err) {
+    flashToast(err instanceof Error ? err.message : String(err), 3200);
+  } finally {
+    sendingTestDanmaku.value = false;
+  }
+}
+
+async function handleTestTts() {
+  await saveCurrentConfig();
+  ttsStatusMsg.value = '正在同步试听头顶气泡与桌面语音...';
+  await triggerTestTts('哈喽各位老铁！本鲸大肥鱼上线啦，主播专心打游戏，弹幕交给我来聊！');
+}
+
+async function handleStartFeiyuService() {
+  try {
+    feiyuVoiceStarting.value = true;
+    const msg = await startFeiyuVoiceService();
+    ttsStatusMsg.value = msg;
+    flashToast(msg, 3500);
+    if (feiyuPollTimer !== null) window.clearInterval(feiyuPollTimer);
+    let tries = 0;
+    feiyuPollTimer = window.setInterval(async () => {
+      tries += 1;
+      const ok = await checkFeiyuVoiceHealth();
+      feiyuVoiceReady.value = ok;
+      if (ok) {
+        feiyuVoiceStarting.value = false;
+        ttsStatusMsg.value = '🟢 本地 FeiyuVoice 语音服务已就绪！点击「试听」立即体验';
+        if (feiyuPollTimer !== null) {
+          window.clearInterval(feiyuPollTimer);
+          feiyuPollTimer = null;
+        }
+      } else if (tries >= 35) {
+        feiyuVoiceStarting.value = false;
+        if (feiyuPollTimer !== null) {
+          window.clearInterval(feiyuPollTimer);
+          feiyuPollTimer = null;
+        }
+      }
+    }, 1200);
+  } catch (err) {
+    feiyuVoiceStarting.value = false;
+    ttsStatusMsg.value = `启动失败：${String(err)}`;
+  }
+}
+
+async function handleResetPrompt() {
+  await updateConfig({ aiSystemPrompt: DEFAULT_CONFIG.aiSystemPrompt });
+  flashToast('已恢复大肥鱼默认搞怪人设');
+}
+
+async function handleClearAiHistory() {
+  await clearAiHistory();
+  flashToast('已清空近期聊天记忆');
+}
+
+async function copyText(text: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    flashToast(`已复制${label}`);
+  } catch {
+    flashToast('复制失败，请手动选中复制');
+  }
+}
+
+async function playAnimNow(name: string) {
+  await dispatchReaction({
+    kind: 'animation',
+    animation: name,
+    text: `正在表演：${name}`,
+    durationMs: 7000,
+  });
+}
+
+async function popMemeNow(name: string) {
+  const meta = MEME_CATALOG.find((m) => m.name === name);
+  await dispatchReaction({
+    kind: 'meme',
+    meme: name,
+    text: meta?.caption ?? name,
+    durationMs: 4500,
+  });
+}
+
+function formatLogTime(ts: number): string {
+  return new Date(ts).toTimeString().slice(0, 8);
+}
 
 const categoryTabs = computed(() => ['全部', ...LIFE_CATEGORIES.map((c) => c.id), '互动与事件']);
 
@@ -156,54 +323,17 @@ const filteredAnims = computed(() => {
   return pool.filter((name) => name.toLowerCase().includes(q));
 });
 
-const apiCurlExample = computed(
-  () =>
-    `curl -X POST http://127.0.0.1:${config.value.obsPort}/api/event \\\n  -H "Content-Type: application/json" \\\n  -d '{"kind":"gift","animation":"余额-钱袋满溢","meme":"厉害了我的鲸","text":"谢谢老板送的大火箭！"}'`
-);
-
-async function updateConfig(patch: Partial<AppConfig>) {
-  const next: AppConfig = { ...config.value, ...patch };
-  config.value = next;
-  await persistConfig(next);
-}
-
-async function copyText(text: string, label: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-    copiedToast.value = `已复制${label}！`;
-    window.setTimeout(() => {
-      copiedToast.value = '';
-    }, 2200);
-  } catch {
-    copiedToast.value = '复制失败，请手动选中复制';
-  }
-}
-
-async function playAnimNow(name: string) {
-  await dispatchReaction({
-    kind: 'animation',
-    animation: name,
-    text: `正在表演：${name}`,
-    durationMs: 8000,
-  });
-}
-
-async function popMemeNow(name: string) {
-  const meta = MEME_CATALOG.find((m) => m.name === name);
-  await dispatchReaction({
-    kind: 'meme',
-    meme: name,
-    text: meta?.caption ?? name,
-    durationMs: 4800,
-  });
-}
-
-async function sendLivePreset(payload: ReactionPayload) {
-  await dispatchReaction(payload);
-}
+let tapTimes: number[] = [];
+let cpsTimer: number | null = null;
+let unsub: (() => void) | null = null;
+let unsubCapture: (() => void) | null = null;
+let unsubGamepad: (() => void) | null = null;
+let unsubAiLog: (() => void) | null = null;
+let unsubDouyinBridge: (() => void) | null = null;
+let unsubTtsStatus: (() => void) | null = null;
 
 function handleInputMonitor(ev: InputPayload) {
-  if (ev.kind === 'key_down' || ev.kind === 'mouse_down') {
+  if (ev.kind === 'key_down' || ev.kind === 'mouse_down' || ev.kind === 'pad_down') {
     const now = performance.now();
     tapTimes.push(now);
     tapTimes = tapTimes.filter((t) => t >= now - 1200);
@@ -211,26 +341,38 @@ function handleInputMonitor(ev: InputPayload) {
   }
   if (ev.kind === 'key_down') {
     const side = ev.hand === 'left' ? '左手区' : ev.hand === 'right' ? '右手区' : '双手(空格)';
-    const keyInfo = ev.label ? ` [${ev.label}]` : ' [隐私保护已隐藏字符]';
-    lastInputSummary.value = `⌨️ 键盘按下 · ${side}${keyInfo}`;
+    const keyInfo = ev.label ? ` [${ev.label}]` : ' [隐私隐藏]';
+    lastInputSummary.value = `⌨️ 键盘 · ${side}${keyInfo}`;
+  } else if (ev.kind === 'pad_down') {
+    gamepadConnected.value = true;
+    const side = ev.hand === 'left' ? '左手区' : ev.hand === 'right' ? '右手区' : '双手';
+    const padLabel = formatPadButtonLabel(ev.button, config.value.gamepadStyle || 'xbox');
+    lastInputSummary.value = `🎮 手柄 · ${side} [${padLabel}]`;
+  } else if (ev.kind === 'pad_axis' && ev.hand) {
+    gamepadConnected.value = true;
+    lastInputSummary.value = `🎮 手柄摇杆 · L(${(ev.lx ?? 0).toFixed(2)}, ${(ev.ly ?? 0).toFixed(2)})`;
   } else if (ev.kind === 'mouse_down') {
-    lastInputSummary.value = `🖱️ 鼠标点击 · ${ev.button ?? 'left'} 键`;
-  } else if (ev.kind === 'mouse_wheel') {
-    lastInputSummary.value = `🖱️ 鼠标滚轮 · ${ev.wheel && ev.wheel > 0 ? '向上' : '向下'}`;
+    lastInputSummary.value = `🖱️ 鼠标 · ${ev.button ?? 'left'} 键`;
   }
 }
 
 onMounted(async () => {
-  const [cfg, man, count, capVis] = await Promise.all([
+  const [cfg, man, capVis, padConn, logs, bridgeOpen, voiceOk] = await Promise.all([
     fetchConfig(),
     fetchAssetsManifest(),
-    fetchObsClientCount(),
     getLiveCaptureVisible(),
+    fetchGamepadConnected(),
+    fetchAiLogs(),
+    getDouyinBridgeOpen(),
+    checkFeiyuVoiceHealth(),
   ]);
   config.value = cfg;
   manifest.value = man;
-  obsClients.value = count;
   captureWindowOpen.value = capVis;
+  gamepadConnected.value = padConn;
+  aiLogs.value = logs;
+  douyinBridgeOpen.value = bridgeOpen;
+  feiyuVoiceReady.value = voiceOk;
 
   cpsTimer = window.setInterval(() => {
     const now = performance.now();
@@ -240,69 +382,113 @@ onMounted(async () => {
 
   unsub = subscribeRuntimeEvents({
     onConfig: (next) => {
-      config.value = next;
+      const activeTag = document.activeElement?.tagName;
+      const editingText = activeTag === 'INPUT' || activeTag === 'TEXTAREA';
+      const keepKey = !next.aiApiKey && config.value.aiApiKey ? config.value.aiApiKey : next.aiApiKey;
+      const keepTtsKey = !next.ttsApiKey && config.value.ttsApiKey ? config.value.ttsApiKey : next.ttsApiKey;
+      if (editingText) {
+        config.value = {
+          ...next,
+          aiApiKey: config.value.aiApiKey,
+          aiModel: config.value.aiModel,
+          aiBaseUrl: config.value.aiBaseUrl,
+          aiSystemPrompt: config.value.aiSystemPrompt,
+          douyinRoomUrl: config.value.douyinRoomUrl,
+          ttsGptsovitsUrl: config.value.ttsGptsovitsUrl,
+          ttsRefAudio: config.value.ttsRefAudio,
+          ttsRefText: config.value.ttsRefText,
+          ttsApiUrl: config.value.ttsApiUrl,
+          ttsApiKey: config.value.ttsApiKey,
+          ttsApiModel: config.value.ttsApiModel,
+          ttsApiVoice: config.value.ttsApiVoice,
+        };
+      } else {
+        config.value = { ...next, aiApiKey: keepKey, ttsApiKey: keepTtsKey };
+      }
     },
     onInput: handleInputMonitor,
-    onStats: (c) => {
-      obsClients.value = c;
-    },
   });
   unsubCapture = subscribeCaptureState((vis) => {
     captureWindowOpen.value = vis;
   });
+  unsubGamepad = subscribeGamepadState((conn) => {
+    gamepadConnected.value = conn;
+  });
+  unsubAiLog = subscribeAiLogs((log) => {
+    aiLogs.value = [log, ...aiLogs.value.filter((x) => x.id !== log.id)].slice(0, 30);
+  });
+  unsubDouyinBridge = subscribeDouyinBridgeState((open) => {
+    douyinBridgeOpen.value = open;
+  });
+  unsubTtsStatus = subscribeTtsStatus((st) => {
+    ttsStatusMsg.value = st.message;
+  });
+
+  const refreshVoices = () => {
+    localVoices.value = listLocalChineseVoices();
+  };
+  refreshVoices();
+  if ('speechSynthesis' in window) {
+    window.speechSynthesis.onvoiceschanged = refreshVoices;
+  }
 });
 
 onBeforeUnmount(() => {
   unsub?.();
   unsubCapture?.();
+  unsubGamepad?.();
+  unsubAiLog?.();
+  unsubDouyinBridge?.();
+  unsubTtsStatus?.();
   if (cpsTimer !== null) window.clearInterval(cpsTimer);
+  if (feiyuPollTimer !== null) window.clearInterval(feiyuPollTimer);
 });
 </script>
 
 <template>
   <div class="dashboard">
-    <!-- Top Header -->
     <header class="dash-header">
       <div class="brand">
-        <img :src="logoUrl" alt="logo" class="brand-logo" />
+        <img :src="bundledLogo" alt="logo" class="brand-logo" />
         <div>
-          <h1>大肥鱼键鼠桌宠控制台</h1>
-          <p class="subtitle">dsh-pet 透明生活流 × BongoCat 全局键鼠映射 × OBS 直播透明源</p>
+          <h1>大肥鱼直播桌宠控制台</h1>
+          <p class="subtitle">键鼠手柄映射 · 抖音直播绿幕 · DeepSeek 弹幕语音小助手</p>
         </div>
       </div>
       <div class="live-pills">
-        <span class="pill">⚡ 手速 {{ liveCps.toFixed(1) }} 次/秒</span>
-        <span class="pill" :class="{ online: obsClients > 0 }">
-          🎥 OBS 连接数：{{ obsClients }}
+        <span class="pill">⚡ {{ liveCps.toFixed(1) }} 次/秒</span>
+        <span class="pill" :class="{ online: gamepadConnected }">
+          🎮 {{ gamepadConnected ? '手柄已连' : '无手柄' }}
+        </span>
+        <span class="pill" :class="{ online: douyinBridgeOpen }">
+          💬 {{ douyinBridgeOpen ? '弹幕监听中' : '未监听弹幕' }}
         </span>
       </div>
     </header>
 
-    <!-- Navigation Tabs -->
     <nav class="tab-bar">
       <button :class="{ active: activeTab === 'general' }" @click="activeTab = 'general'">
-        🎹 键鼠映射与外观
+        🎹 外观与键鼠
       </button>
-      <button :class="{ active: activeTab === 'obs' }" @click="activeTab = 'obs'">
-        🎥 直播间接入 (抖音 / OBS)
+      <button :class="{ active: activeTab === 'live' }" @click="activeTab = 'live'">
+        📺 抖音直播
       </button>
-      <button :class="{ active: activeTab === 'animations' }" @click="activeTab = 'animations'">
-        🎬 动画点播 ({{ manifest.webm.length }})
+      <button :class="{ active: activeTab === 'ai' }" @click="activeTab = 'ai'">
+        🤖 AI 弹幕语音
       </button>
-      <button :class="{ active: activeTab === 'memes' }" @click="activeTab = 'memes'">
-        🐳 表情包图库 ({{ manifest.memes.length }})
+      <button :class="{ active: activeTab === 'gallery' }" @click="activeTab = 'gallery'">
+        🎬 动画与表情包
       </button>
     </nav>
 
-    <div v-if="copiedToast" class="toast">{{ copiedToast }}</div>
+    <div v-if="toastMsg" class="toast">{{ toastMsg }}</div>
 
-    <!-- Main Scrollable Body -->
     <main class="dash-body">
-      <!-- TAB 1: General & Keymap -->
+      <!-- TAB 1: 外观与键鼠 -->
       <section v-if="activeTab === 'general'" class="panel-grid">
         <div class="card full-span">
           <div class="card-title">
-            键鼠映射视觉模式（全局快捷键 {{ config.toggleShortcut || 'Ctrl+Q' }} 随时切换，鼠标点击不会误切）
+            敲击视觉形态（全局快捷键 {{ config.toggleShortcut || 'Ctrl+Q' }} 一键切换）
           </div>
           <div class="mode-cards">
             <button
@@ -310,35 +496,29 @@ onBeforeUnmount(() => {
               :class="{ selected: config.keymapMode === 'layered' }"
               @click="updateConfig({ keymapMode: 'layered' })"
             >
-              <div class="mode-icon">🎹</div>
-              <div class="mode-name">一体式 BongoCat Q版大肥鱼</div>
-              <div class="mode-desc">
-                手部与角色完全一体的 4 帧像素对齐 Q 版大肥鱼，配简约无线鼠标与发光飞出字母，零鬼畜、自然跟手拍打。
-              </div>
+              <div class="mode-name">🎹 Q 版大肥鱼桌台态</div>
+              <div class="mode-desc">左右手同步拍打键盘/鼠标/手柄，带按键发光与字母飞出。</div>
             </button>
             <button
               class="mode-card"
               :class="{ selected: config.keymapMode === 'video_speed' }"
               @click="updateConfig({ keymapMode: 'video_speed' })"
             >
-              <div class="mode-icon">🔥</div>
-              <div class="mode-name">渐进冒火敲电脑模式</div>
-              <div class="mode-desc">
-                检测到键盘输入时自动切入，严格随实时打字速度递增：轻松微笑 → 严肃专注 → 冒小火苗 → 头顶熊熊冒火！停手后自动切回日常大肥鱼动画。
-              </div>
+              <div class="mode-name">🔥 渐进冒火敲电脑态</div>
+              <div class="mode-desc">随手速渐进：轻松 → 严肃 → 冒小火 → 头顶熊熊烈火狂敲。</div>
             </button>
           </div>
           <div class="monitor-strip">
-            <span class="monitor-label">全局 Raw Input 实时监听：</span>
+            <span class="monitor-label">实时监听：</span>
             <span class="monitor-val">{{ lastInputSummary }}</span>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-title">键鼠行为参数</div>
+          <div class="card-title">键鼠与手柄映射</div>
 
           <label class="switch-row">
-            <span>启用全局键鼠映射</span>
+            <span>启用全局键盘映射</span>
             <input
               type="checkbox"
               :checked="config.keymapEnabled"
@@ -347,10 +527,29 @@ onBeforeUnmount(() => {
           </label>
 
           <label class="switch-row">
-            <span>
-              桌台水平镜像（人物右手握鼠 ↔ 屏幕右侧握鼠）
-              <small>开启后按 BongoCat 原版镜像视角，大肥鱼用真实右手握鼠标</small>
-            </span>
+            <span>启用全局手柄映射（Xbox / PS / Switch）</span>
+            <input
+              type="checkbox"
+              :checked="config.gamepadEnabled"
+              @change="updateConfig({ gamepadEnabled: ($event.target as HTMLInputElement).checked })"
+            />
+          </label>
+
+          <div v-if="config.gamepadEnabled" class="field-row">
+            <label>手柄按键图标风格</label>
+            <select
+              class="text-input"
+              :value="config.gamepadStyle || 'xbox'"
+              @change="updateConfig({ gamepadStyle: ($event.target as HTMLSelectElement).value as GamepadStyle })"
+            >
+              <option value="xbox">Xbox（A / B / X / Y · LB / RB / LT / RT）</option>
+              <option value="ps">PlayStation（✕ / ○ / □ / △ · L1 / R1 / L2 / R2）</option>
+              <option value="switch">Switch（B / A / Y / X · L / R / ZL / ZR）</option>
+            </select>
+          </div>
+
+          <label class="switch-row">
+            <span>桌台水平镜像</span>
             <input
               type="checkbox"
               :checked="config.deskMirrored"
@@ -359,19 +558,7 @@ onBeforeUnmount(() => {
           </label>
 
           <label class="switch-row">
-            <span>
-              直播隐私保护模式
-              <small>隐藏虚拟键盘具体字符，仅保留可爱拍打与发光区</small>
-            </span>
-            <input
-              type="checkbox"
-              :checked="config.privacyMode"
-              @change="updateConfig({ privacyMode: ($event.target as HTMLInputElement).checked })"
-            />
-          </label>
-
-          <label class="switch-row">
-            <span>显示实时手速 / 连击小徽章</span>
+            <span>显示实时手速 / 连击胶囊</span>
             <input
               type="checkbox"
               :checked="config.showCpsBadge"
@@ -380,22 +567,16 @@ onBeforeUnmount(() => {
           </label>
 
           <label class="switch-row">
-            <span>
-              敲击彩蛋表情包
-              <small>连击或敲回车时偶尔弹出大肥鱼吐槽表情包</small>
-            </span>
+            <span>直播隐私保护（隐藏真实键帽字母）</span>
             <input
               type="checkbox"
-              :checked="config.hotkeyMemeEnabled"
-              @change="updateConfig({ hotkeyMemeEnabled: ($event.target as HTMLInputElement).checked })"
+              :checked="config.privacyMode"
+              @change="updateConfig({ privacyMode: ($event.target as HTMLInputElement).checked })"
             />
           </label>
 
           <div class="shortcut-row">
-            <div class="shortcut-info">
-              <span>切换形态全局快捷键</span>
-              <small>点击右侧按钮后直接按下想要的新组合键（支持 Ctrl/Alt/Shift + 字母 或 F1~F12）</small>
-            </div>
+            <span>形态切换快捷键</span>
             <div class="shortcut-actions">
               <button
                 class="shortcut-btn"
@@ -403,27 +584,27 @@ onBeforeUnmount(() => {
                 @click="recordingShortcut = !recordingShortcut"
                 @keydown="onShortcutKeyDown"
               >
-                {{ recordingShortcut ? '请按下新快捷键 (ESC取消)...' : `⌨️ ${config.toggleShortcut || 'Ctrl+Q'}` }}
+                {{ recordingShortcut ? '请按新组合键 (ESC取消)' : `⌨️ ${config.toggleShortcut || 'Ctrl+Q'}` }}
               </button>
               <button
                 v-if="config.toggleShortcut !== 'Ctrl+Q'"
                 class="reset-mini-btn"
                 @click="updateConfig({ toggleShortcut: 'Ctrl+Q' })"
               >
-                恢复默认
+                默认
               </button>
             </div>
           </div>
 
           <div class="threshold-box">
             <div class="threshold-head">
-              <span>🔥 敲击状态速度阈值（字/秒）</span>
+              <span>🔥 冒火速度阈值（字/秒）</span>
               <button class="reset-mini-btn" @click="resetThresholds">恢复默认</button>
             </div>
             <div class="slider-row compact">
               <div class="slider-head">
-                <span>😤 阶段 1 · 表情转严肃</span>
-                <strong>≥ {{ thresholds[0].toFixed(1) }} 字/秒</strong>
+                <span>😤 严肃专注</span>
+                <strong>≥ {{ thresholds[0].toFixed(1) }}</strong>
               </div>
               <input
                 type="range"
@@ -436,8 +617,8 @@ onBeforeUnmount(() => {
             </div>
             <div class="slider-row compact">
               <div class="slider-head">
-                <span>🔥 阶段 2 · 开始冒小火苗</span>
-                <strong>≥ {{ thresholds[1].toFixed(1) }} 字/秒</strong>
+                <span>🔥 冒小火苗</span>
+                <strong>≥ {{ thresholds[1].toFixed(1) }}</strong>
               </div>
               <input
                 type="range"
@@ -450,8 +631,8 @@ onBeforeUnmount(() => {
             </div>
             <div class="slider-row compact">
               <div class="slider-head">
-                <span>🌋 阶段 3 · 头顶熊熊冒大火</span>
-                <strong>≥ {{ thresholds[2].toFixed(1) }} 字/秒</strong>
+                <span>🌋 熊熊大火</span>
+                <strong>≥ {{ thresholds[2].toFixed(1) }}</strong>
               </div>
               <input
                 type="range"
@@ -466,7 +647,7 @@ onBeforeUnmount(() => {
 
           <div class="slider-row">
             <div class="slider-head">
-              <span>无操作切回「生活流」延迟</span>
+              <span>停手切回日常延迟</span>
               <strong>{{ config.idleTimeoutSec.toFixed(1) }} 秒</strong>
             </div>
             <input
@@ -481,7 +662,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="card">
-          <div class="card-title">桌面窗口与生活流设置</div>
+          <div class="card-title">桌面外观与互动</div>
 
           <div class="slider-row">
             <div class="slider-head">
@@ -508,10 +689,7 @@ onBeforeUnmount(() => {
           </label>
 
           <label class="switch-row">
-            <span>
-              鼠标穿透（游戏防误触）
-              <small>开启后点击穿透桌宠，可随时从这里或托盘关闭</small>
-            </span>
+            <span>鼠标穿透（游戏防误触）</span>
             <input
               type="checkbox"
               :checked="config.clickThrough"
@@ -520,7 +698,7 @@ onBeforeUnmount(() => {
           </label>
 
           <label class="switch-row">
-            <span>固定机位（禁止自动漫游走路）</span>
+            <span>固定机位（禁止漫游走动）</span>
             <input
               type="checkbox"
               :checked="config.fixedPosition"
@@ -529,7 +707,7 @@ onBeforeUnmount(() => {
           </label>
 
           <label class="switch-row">
-            <span>生活流自动弹出表情包</span>
+            <span>日常自动弹随机表情包</span>
             <input
               type="checkbox"
               :checked="config.memeEnabled"
@@ -538,7 +716,7 @@ onBeforeUnmount(() => {
           </label>
 
           <label class="switch-row">
-            <span>点击大肥鱼音效 (click-duck.wav)</span>
+            <span>点击大肥鱼音效</span>
             <input
               type="checkbox"
               :checked="config.clickSoundEnabled"
@@ -548,25 +726,25 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- TAB 2: Live Stream (Douyin Live Companion + OBS) -->
-      <section v-if="activeTab === 'obs'" class="panel-grid">
+      <!-- TAB 2: 抖音直播 -->
+      <section v-if="activeTab === 'live'" class="panel-grid">
         <div class="card full-span">
-          <div class="card-title">📺 抖音直播伴侣专用捕获窗口（免 OBS · 纯绿幕无杂边）</div>
+          <div class="card-title">📺 抖音直播伴侣 · 绿幕捕获窗口</div>
           <div class="capture-action-row">
             <button
               class="primary-btn capture-toggle-btn"
               :class="{ active: captureWindowOpen }"
               @click="toggleCaptureWindow"
             >
-              {{ captureWindowOpen ? '⏹ 关闭抖音直播捕获窗口' : '📺 打开抖音直播捕获窗口' }}
+              {{ captureWindowOpen ? '⏹ 关闭绿幕捕获窗口' : '📺 打开绿幕捕获窗口' }}
             </button>
             <span class="capture-status-pill" :class="{ open: captureWindowOpen }">
-              {{ captureWindowOpen ? '● 捕获窗口运行中（请勿最小化）' : '○ 捕获窗口未开启' }}
+              {{ captureWindowOpen ? '● 捕获窗口运行中（请勿最小化）' : '○ 未开启' }}
             </span>
           </div>
 
           <div class="bg-swatch-row">
-            <span class="swatch-label">抠像背景色：</span>
+            <span class="swatch-label">抠像背景：</span>
             <button
               v-for="bg in CAPTURE_BG_OPTIONS"
               :key="bg.key"
@@ -579,16 +757,10 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <ol class="guide-list">
-            <li>点击上方按钮开启独立窗口（标题：<strong>大肥鱼直播捕获窗口 (抖音直播伴侣选我)</strong>），可自由拉大窗口提升清晰度。</li>
-            <li>在抖音直播伴侣点击 <strong>「添加素材 → 画面捕捉 → 窗口」</strong>，下拉选中该窗口（直播时请保持<strong>不要最小化</strong>，被游戏盖在底层也能正常抓取）。</li>
-            <li>选中直播画面中的大肥鱼窗口，打开右侧 <strong>「抠图 / 绿幕抠像」</strong> 选择绿色即可完美透明叠加（已自动关闭外阴影避免绿边）。</li>
-          </ol>
-
-          <label class="switch-row obs-toggle">
+          <label class="switch-row">
             <span>
-              隐藏本地桌面大肥鱼，仅保留直播捕获窗口 / OBS 推流
-              <small>打游戏时避免桌宠挡视线，直播间里的大肥鱼依然实时响应敲键盘与表情包</small>
+              隐藏本地桌面大肥鱼，仅保留直播捕获窗口
+              <small>打游戏防遮挡；语音播报与弹幕回复照常生效</small>
             </span>
             <input
               type="checkbox"
@@ -596,92 +768,471 @@ onBeforeUnmount(() => {
               @change="updateConfig({ desktopVisible: !($event.target as HTMLInputElement).checked })"
             />
           </label>
+
+          <ol class="guide-list">
+            <li>点击上方打开捕获窗，在抖音直播伴侣选 <strong>添加素材 → 画面捕捉 → 窗口</strong>，选择 <strong>大肥鱼直播捕获窗口</strong>。</li>
+            <li>选中图层开启右侧 <strong>绿幕抠像</strong> 选绿色，即可干净叠加到直播间画面中。</li>
+          </ol>
         </div>
 
         <div class="card full-span">
-          <div class="card-title">OBS Studio / B站直播姬 浏览器源一键接入（原生透明通道，免绿幕）</div>
-          <div class="obs-url-box">
-            <code>{{ manifest.obsUrl }}</code>
-            <button class="primary-btn" @click="copyText(manifest.obsUrl, 'OBS 浏览器源地址')">
-              📋 复制地址
-            </button>
-          </div>
-          <ul class="guide-list">
-            <li>若使用 OBS Studio / B站直播姬，直接添加「浏览器源 (Browser Source)」并粘贴上方 URL。</li>
-            <li>建议宽高填 <strong>520 × 440</strong>（或 600 × 500），帧率 <strong>60 FPS</strong>，背景原生 Alpha 透明。</li>
-          </ul>
-        </div>
-
-        <div class="card">
-          <div class="card-title">直播间互动模拟器（点击立即同步到桌面与 OBS）</div>
-          <div class="preset-stack">
+          <div class="card-title">💬 内置抖音弹幕监听（只读 · 自动静音 · 免 F12）</div>
+          <div class="test-dm-box">
+            <input
+              v-model="config.douyinRoomUrl"
+              type="text"
+              class="text-input msg-in"
+              placeholder="填入抖音直播间号或链接（如 123456789 或 https://live.douyin.com/123456789）"
+              @blur="saveCurrentConfig"
+              @keydown.enter="toggleDouyinBridge"
+            />
             <button
-              v-for="p in LIVE_REACTION_PRESETS"
-              :key="p.id"
-              class="preset-btn"
-              @click="sendLivePreset(p.payload)"
+              class="primary-btn"
+              :class="{ active: douyinBridgeOpen }"
+              @click="toggleDouyinBridge"
             >
-              {{ p.title }}
+              {{ douyinBridgeOpen ? '⏹ 停止监听' : '🚀 启动弹幕监听' }}
             </button>
           </div>
-        </div>
 
-        <div class="card">
-          <div class="card-title">外部弹幕机 / 礼物机器人 Webhook API</div>
-          <p class="api-desc">
-            后续接入 B站 / 抖音 / Twitch 弹幕监听工具时，只需向本地接口 POST 一条 JSON，即可触发大肥鱼播动画与弹表情包：
-          </p>
-          <pre class="code-block">{{ apiCurlExample }}</pre>
-          <button class="secondary-btn" @click="copyText(apiCurlExample, 'API 测试命令')">
-            📋 复制 curl 测试命令
-          </button>
+          <label class="switch-row">
+            <span>
+              打开「绿幕捕获窗口」时自动启动弹幕监听
+              <small>收到新弹幕后由 DeepSeek 生成回复，同步在大肥鱼头顶弹出气泡并朗读语音（不向公屏发弹幕，零风控）</small>
+            </span>
+            <input
+              type="checkbox"
+              :checked="config.douyinAutoBridge"
+              @change="updateConfig({ douyinAutoBridge: ($event.target as HTMLInputElement).checked })"
+            />
+          </label>
+
+          <details class="compact-details">
+            <summary>其他平台（OBS / B站直播姬）透明浏览器源地址</summary>
+            <div class="obs-inline">
+              <code>{{ manifest.obsUrl }}</code>
+              <button class="reset-mini-btn" @click="copyText(manifest.obsUrl, 'OBS 透明源地址')">复制</button>
+            </div>
+          </details>
         </div>
       </section>
 
-      <!-- TAB 3: Animations -->
-      <section v-if="activeTab === 'animations'" class="card">
-        <div class="toolbar">
-          <input
-            v-model="animSearch"
-            type="text"
-            class="search-input"
-            placeholder="搜索大肥鱼动画（如：写代码、烟花、吃白饭、跳舞…）"
-          />
-          <div class="cat-chips">
-            <button
-              v-for="cat in categoryTabs"
-              :key="cat"
-              class="chip"
-              :class="{ active: selectedCat === cat }"
-              @click="selectedCat = cat"
-            >
-              {{ cat }}
-            </button>
+      <!-- TAB 3: AI 弹幕与语音 -->
+      <section v-if="activeTab === 'ai'" class="panel-grid">
+        <div class="card">
+          <div class="card-title">🤖 DeepSeek 弹幕回复</div>
+
+          <label class="switch-row">
+            <span>启用 AI 自动回复弹幕</span>
+            <input
+              type="checkbox"
+              :checked="config.aiEnabled"
+              @change="updateConfig({ aiEnabled: ($event.target as HTMLInputElement).checked })"
+            />
+          </label>
+
+          <div class="field-row">
+            <label>DeepSeek API Key（仅存本机）</label>
+            <div class="key-input-wrap">
+              <input
+                v-model="config.aiApiKey"
+                :type="showApiKey ? 'text' : 'password'"
+                class="text-input"
+                placeholder="输入 sk-..."
+                @blur="saveCurrentConfig"
+              />
+              <button class="reset-mini-btn" @click="showApiKey = !showApiKey">
+                {{ showApiKey ? '隐藏' : '显示' }}
+              </button>
+            </div>
+          </div>
+
+          <div class="field-row two-col">
+            <div>
+              <label>DeepSeek 模型</label>
+              <select
+                class="text-input"
+                :value="config.aiModel || 'deepseek-flash'"
+                @change="updateConfig({ aiModel: ($event.target as HTMLSelectElement).value })"
+              >
+                <option value="deepseek-flash">⚡ DeepSeek-V4.1-Flash（极速 · 约 1.2s · 推荐）</option>
+                <option value="deepseek-v4-pro">🧠 DeepSeek-V4-Pro（旗舰最强 · 约 4s）</option>
+                <option value="deepseek-chat">💬 deepseek-chat（旧版兼容）</option>
+              </select>
+            </div>
+            <div>
+              <label>回复冷却间隔：{{ config.aiCooldownSec }} 秒</label>
+              <input
+                type="range"
+                min="2"
+                max="30"
+                step="1"
+                :value="config.aiCooldownSec"
+                @input="updateConfig({ aiCooldownSec: Number(($event.target as HTMLInputElement).value) })"
+              />
+            </div>
+          </div>
+
+          <div class="field-row">
+            <div class="prompt-head">
+              <label>大肥鱼人设提示词</label>
+              <div class="prompt-btns">
+                <button class="reset-mini-btn" @click="handleClearAiHistory">清空记忆</button>
+                <button class="reset-mini-btn" @click="handleResetPrompt">恢复默认</button>
+              </div>
+            </div>
+            <textarea
+              v-model="config.aiSystemPrompt"
+              class="prompt-area"
+              rows="5"
+              @blur="saveCurrentConfig"
+            />
           </div>
         </div>
-        <div class="anim-grid">
-          <button
-            v-for="name in filteredAnims"
-            :key="name"
-            class="anim-card"
-            @click="playAnimNow(name)"
-          >
-            <span class="play-badge">▶</span>
-            <span class="anim-name">{{ name }}</span>
-          </button>
+
+        <div class="card">
+          <div class="card-title">🎙️ 大肥鱼语音播报（走桌面音频 · 气泡随语音同步生灭）</div>
+
+          <div class="capture-action-row">
+            <label class="switch-inline">
+              <input
+                type="checkbox"
+                :checked="config.ttsEnabled"
+                @change="updateConfig({ ttsEnabled: ($event.target as HTMLInputElement).checked })"
+              />
+              <span>开启语音播报（语音结束自动关闭聊天框）</span>
+            </label>
+            <button class="primary-btn" @click="handleTestTts">🔊 试听</button>
+          </div>
+          <div v-if="ttsStatusMsg" class="tts-hint">{{ ttsStatusMsg }}</div>
+
+          <div class="field-row">
+            <label>语音引擎</label>
+            <select
+              class="text-input"
+              :value="config.ttsProvider || 'browser_anime'"
+              @change="updateConfig({ ttsProvider: ($event.target as HTMLSelectElement).value as TtsProvider })"
+            >
+              <option value="browser_anime">⚡ 内置二次元少女调音（免部署，0 显存 · 默认）</option>
+              <option value="feiyu_voice">🐋 本地 FeiyuVoice CosyVoice3（大肥鱼官方开源微调声库）</option>
+              <option value="openai_tts">☁️ 云端神经语音（硅基流动 CosyVoice2 / OpenAI TTS）</option>
+              <option value="gptsovits">🎛️ 本地 GPT-SoVITS v2（自定义干声）</option>
+            </select>
+          </div>
+
+          <div class="tts-sliders">
+            <div class="slider-row compact">
+              <div class="slider-head">
+                <span>音量</span>
+                <strong>{{ Math.round(config.ttsVolume * 100) }}%</strong>
+              </div>
+              <input
+                type="range"
+                min="0.1"
+                max="1.0"
+                step="0.05"
+                :value="config.ttsVolume"
+                @input="updateConfig({ ttsVolume: Number(($event.target as HTMLInputElement).value) })"
+              />
+            </div>
+            <div class="slider-row compact">
+              <div class="slider-head">
+                <span>语速</span>
+                <strong>{{ config.ttsRate.toFixed(2) }}x</strong>
+              </div>
+              <input
+                type="range"
+                min="0.75"
+                max="1.5"
+                step="0.05"
+                :value="config.ttsRate"
+                @input="updateConfig({ ttsRate: Number(($event.target as HTMLInputElement).value) })"
+              />
+            </div>
+            <div v-if="config.ttsProvider === 'browser_anime'" class="slider-row compact">
+              <div class="slider-head">
+                <span>二次元音调</span>
+                <strong>{{ config.ttsPitch.toFixed(2) }}</strong>
+              </div>
+              <input
+                type="range"
+                min="0.8"
+                max="1.7"
+                step="0.04"
+                :value="config.ttsPitch"
+                @input="updateConfig({ ttsPitch: Number(($event.target as HTMLInputElement).value) })"
+              />
+            </div>
+          </div>
+
+          <div v-if="config.ttsProvider === 'browser_anime' && localVoices.length > 0" class="field-row">
+            <label>系统声线</label>
+            <select
+              class="text-input"
+              :value="config.ttsBrowserVoice"
+              @change="updateConfig({ ttsBrowserVoice: ($event.target as HTMLSelectElement).value })"
+            >
+              <option value="">自动优选中文女声</option>
+              <option v-for="v in localVoices" :key="v" :value="v">{{ v }}</option>
+            </select>
+          </div>
+
+          <div v-if="config.ttsProvider === 'feiyu_voice'" class="tts-subbox">
+            <div class="field-row">
+              <label>大肥鱼声线风格（Esmerubphire/FeiyuVoice-CosyVoice3）</label>
+              <div class="cat-chips">
+                <button
+                  class="chip"
+                  :class="{ active: (config.ttsFeiyuStyle || 'cute') === 'cute' }"
+                  @click="updateConfig({ ttsFeiyuStyle: 'cute' })"
+                >
+                  ✨ 活泼可爱（cute · 默认）
+                </button>
+                <button
+                  class="chip"
+                  :class="{ active: config.ttsFeiyuStyle === 'gentle' }"
+                  @click="updateConfig({ ttsFeiyuStyle: 'gentle' })"
+                >
+                  🌙 温柔轻声（gentle）
+                </button>
+              </div>
+            </div>
+            <div class="field-row">
+              <label>本地语音服务地址</label>
+              <div class="key-input-wrap">
+                <input
+                  v-model="config.ttsFeiyuUrl"
+                  type="text"
+                  class="text-input"
+                  placeholder="http://127.0.0.1:9880/tts"
+                  @blur="saveCurrentConfig"
+                />
+                <button
+                  class="primary-btn"
+                  :class="{ active: feiyuVoiceReady }"
+                  @click="handleStartFeiyuService"
+                >
+                  {{ feiyuVoiceReady ? '🟢 已就绪' : feiyuVoiceStarting ? '🟡 加载中...' : '🚀 启动语音服务' }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="config.ttsProvider === 'gptsovits'" class="tts-subbox">
+            <div class="field-row">
+              <label>GPT-SoVITS v2 接口地址</label>
+              <input
+                v-model="config.ttsGptsovitsUrl"
+                type="text"
+                class="text-input"
+                placeholder="http://127.0.0.1:9880/tts"
+                @blur="saveCurrentConfig"
+              />
+            </div>
+            <div class="field-row">
+              <label>大肥鱼参考干声路径（.wav）</label>
+              <input
+                v-model="config.ttsRefAudio"
+                type="text"
+                class="text-input"
+                placeholder="例如：D:\GPT-SoVITS\ref\dafeiyu.wav"
+                @blur="saveCurrentConfig"
+              />
+            </div>
+            <div class="field-row">
+              <label>参考干声台词（prompt_text）</label>
+              <input
+                v-model="config.ttsRefText"
+                type="text"
+                class="text-input"
+                placeholder="填写该音频对应的中文台词"
+                @blur="saveCurrentConfig"
+              />
+            </div>
+          </div>
+
+          <div v-if="config.ttsProvider === 'openai_tts'" class="tts-subbox">
+            <div class="field-row">
+              <label>云端 TTS 地址</label>
+              <input
+                v-model="config.ttsApiUrl"
+                type="text"
+                class="text-input"
+                placeholder="https://api.siliconflow.cn/v1/audio/speech"
+                @blur="saveCurrentConfig"
+              />
+            </div>
+            <div class="field-row">
+              <label>TTS API Key</label>
+              <div class="key-input-wrap">
+                <input
+                  v-model="config.ttsApiKey"
+                  :type="showTtsKey ? 'text' : 'password'"
+                  class="text-input"
+                  placeholder="输入 Key"
+                  @blur="saveCurrentConfig"
+                />
+                <button class="reset-mini-btn" @click="showTtsKey = !showTtsKey">
+                  {{ showTtsKey ? '隐藏' : '显示' }}
+                </button>
+              </div>
+            </div>
+            <div class="field-row two-col">
+              <div>
+                <label>模型</label>
+                <input
+                  v-model="config.ttsApiModel"
+                  type="text"
+                  class="text-input"
+                  placeholder="FunAudioLLM/CosyVoice2-0.5B"
+                  @blur="saveCurrentConfig"
+                />
+              </div>
+              <div>
+                <label>音色 ID</label>
+                <input
+                  v-model="config.ttsApiVoice"
+                  type="text"
+                  class="text-input"
+                  placeholder="FunAudioLLM/CosyVoice2-0.5B:anna"
+                  @blur="saveCurrentConfig"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card full-span">
+          <div class="card-title">💬 大肥鱼头顶聊天框样式（桌面与绿幕直播窗口同步生效）</div>
+          <div class="bubble-custom-grid">
+            <div class="bubble-custom-controls">
+              <div class="slider-row compact">
+                <div class="slider-head">
+                  <span>聊天框字体大小</span>
+                  <strong>{{ config.bubbleFontSize || 19 }} px</strong>
+                </div>
+                <input
+                  type="range"
+                  min="14"
+                  max="28"
+                  step="1"
+                  :value="config.bubbleFontSize || 19"
+                  @input="updateConfig({ bubbleFontSize: Number(($event.target as HTMLInputElement).value) })"
+                />
+              </div>
+
+              <div class="field-row">
+                <label>气泡主题样式</label>
+                <div class="cat-chips">
+                  <button
+                    v-for="opt in BUBBLE_STYLE_OPTIONS"
+                    :key="opt.key"
+                    class="chip"
+                    :class="{ active: (config.bubbleStyle || 'classic') === opt.key }"
+                    @click="updateConfig({ bubbleStyle: opt.key })"
+                  >
+                    {{ opt.label }}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="bubble-preview-stage">
+              <div
+                class="bubble-preview"
+                :class="`preview-${config.bubbleStyle || 'classic'}`"
+                :style="{ fontSize: `${config.bubbleFontSize || 19}px` }"
+              >
+                @老铁：主播这波操作稳了，本鲸先喝口海水压压惊！
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card full-span">
+          <div class="card-title">⚡ 模拟弹幕测试 & 回复记录</div>
+          <div class="test-dm-box">
+            <input v-model="testDanmakuUser" type="text" class="text-input user-in" placeholder="观众昵称" />
+            <input
+              v-model="testDanmakuText"
+              type="text"
+              class="text-input msg-in"
+              placeholder="输入一句测试弹幕，验证头顶气泡与语音同步生灭..."
+              @keydown.enter="handleSendTestDanmaku"
+            />
+            <button class="primary-btn" :disabled="sendingTestDanmaku" @click="handleSendTestDanmaku">
+              {{ sendingTestDanmaku ? '思考中...' : '发送测试' }}
+            </button>
+          </div>
+
+          <div class="ai-log-list">
+            <div v-if="aiLogs.length === 0" class="ai-log-empty">
+              暂无记录。点击「发送测试」即可立即验收大肥鱼头顶气泡与语音同步播报效果！
+            </div>
+            <div v-for="item in aiLogs" :key="item.id" class="ai-log-item" :class="item.status">
+              <div class="ai-log-meta">
+                <span class="ai-log-user">💬 {{ item.user }}：{{ item.danmaku }}</span>
+                <span class="ai-log-time">{{ formatLogTime(item.ts) }}</span>
+              </div>
+              <div v-if="item.status === 'ok'" class="ai-log-reply">
+                🐳 大肥鱼：{{ item.reply }}
+                <span v-if="item.meme" class="ai-meme-tag">{{ item.meme }}</span>
+              </div>
+              <div v-else class="ai-log-err">⚠️ {{ item.error || '回复失败' }}</div>
+            </div>
+          </div>
         </div>
       </section>
 
-      <!-- TAB 4: Memes -->
-      <section v-if="activeTab === 'memes'" class="card">
-        <div class="card-title">点击任意表情包立即在大肥鱼头顶弹出（桌面与 OBS 同步）</div>
-        <div class="meme-grid">
+      <!-- TAB 4: 动画与表情包 -->
+      <section v-if="activeTab === 'gallery'" class="card">
+        <div class="gallery-switch">
           <button
-            v-for="name in manifest.memes"
-            :key="name"
-            class="meme-card"
-            @click="popMemeNow(name)"
+            class="chip"
+            :class="{ active: galleryView === 'animations' }"
+            @click="galleryView = 'animations'"
           >
+            🎬 动画点播 ({{ manifest.webm.length }})
+          </button>
+          <button
+            class="chip"
+            :class="{ active: galleryView === 'memes' }"
+            @click="galleryView = 'memes'"
+          >
+            🐳 表情包图库 ({{ manifest.memes.length }})
+          </button>
+        </div>
+
+        <template v-if="galleryView === 'animations'">
+          <div class="toolbar">
+            <input
+              v-model="animSearch"
+              type="text"
+              class="search-input"
+              placeholder="搜索大肥鱼动画（如：写代码、烟花、吃白饭、跳舞…）"
+            />
+            <div class="cat-chips">
+              <button
+                v-for="cat in categoryTabs"
+                :key="cat"
+                class="chip"
+                :class="{ active: selectedCat === cat }"
+                @click="selectedCat = cat"
+              >
+                {{ cat }}
+              </button>
+            </div>
+          </div>
+          <div class="anim-grid">
+            <button v-for="name in filteredAnims" :key="name" class="anim-card" @click="playAnimNow(name)">
+              <span class="play-badge">▶</span>
+              <span class="anim-name">{{ name }}</span>
+            </button>
+          </div>
+        </template>
+
+        <div v-else class="meme-grid">
+          <button v-for="name in manifest.memes" :key="name" class="meme-card" @click="popMemeNow(name)">
             <img
               :src="buildAssetUrl(manifest.assetsBaseUrl, 'memes', `${name}.png`)"
               :alt="name"
@@ -710,7 +1261,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 16px 22px;
+  padding: 14px 22px;
   border-bottom: 1px solid rgba(120, 185, 255, 0.2);
   background: rgba(11, 22, 46, 0.72);
 }
@@ -722,17 +1273,16 @@ onBeforeUnmount(() => {
 }
 
 .brand-logo {
-  width: 42px;
-  height: 42px;
+  width: 40px;
+  height: 40px;
   border-radius: 12px;
   background: rgba(255, 255, 255, 0.1);
   padding: 3px;
 }
 
 .brand h1 {
-  font-size: 18px;
+  font-size: 17px;
   font-weight: 700;
-  letter-spacing: 0.3px;
 }
 
 .subtitle {
@@ -747,7 +1297,7 @@ onBeforeUnmount(() => {
 }
 
 .pill {
-  padding: 5px 12px;
+  padding: 4px 11px;
   border-radius: 999px;
   font-size: 12px;
   background: rgba(34, 62, 114, 0.7);
@@ -769,7 +1319,7 @@ onBeforeUnmount(() => {
 }
 
 .tab-bar button {
-  padding: 8px 14px;
+  padding: 8px 15px;
   border-radius: 10px;
   border: 1px solid transparent;
   background: transparent;
@@ -793,8 +1343,8 @@ onBeforeUnmount(() => {
 
 .toast {
   position: fixed;
-  top: 70px;
-  right: 26px;
+  top: 68px;
+  right: 24px;
   z-index: 50;
   padding: 8px 16px;
   border-radius: 10px;
@@ -808,20 +1358,20 @@ onBeforeUnmount(() => {
 .dash-body {
   flex: 1;
   overflow-y: auto;
-  padding: 18px 22px 26px;
+  padding: 16px 22px 24px;
 }
 
 .panel-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  gap: 14px;
 }
 
 .card {
   background: rgba(20, 38, 76, 0.65);
   border: 1px solid rgba(120, 188, 255, 0.24);
   border-radius: 16px;
-  padding: 16px 18px;
+  padding: 15px 18px;
   backdrop-filter: blur(8px);
 }
 
@@ -833,7 +1383,7 @@ onBeforeUnmount(() => {
   font-size: 14px;
   font-weight: 700;
   color: #88d4ff;
-  margin-bottom: 12px;
+  margin-bottom: 11px;
 }
 
 .mode-cards {
@@ -844,13 +1394,13 @@ onBeforeUnmount(() => {
 
 .mode-card {
   text-align: left;
-  padding: 14px;
-  border-radius: 14px;
+  padding: 12px 14px;
+  border-radius: 13px;
   border: 2px solid rgba(120, 186, 255, 0.22);
   background: rgba(13, 27, 56, 0.72);
   color: #eaf4ff;
   cursor: pointer;
-  transition: all 150ms ease;
+  transition: all 140ms ease;
 }
 
 .mode-card:hover {
@@ -860,12 +1410,6 @@ onBeforeUnmount(() => {
 .mode-card.selected {
   border-color: #5ee2ff;
   background: linear-gradient(145deg, rgba(35, 79, 158, 0.72), rgba(24, 52, 108, 0.86));
-  box-shadow: 0 0 20px rgba(94, 226, 255, 0.22);
-}
-
-.mode-icon {
-  font-size: 22px;
-  margin-bottom: 6px;
 }
 
 .mode-name {
@@ -876,13 +1420,13 @@ onBeforeUnmount(() => {
 
 .mode-desc {
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.4;
   color: #b4d1f5;
 }
 
 .monitor-strip {
-  margin-top: 12px;
-  padding: 8px 12px;
+  margin-top: 10px;
+  padding: 7px 12px;
   border-radius: 10px;
   background: rgba(9, 20, 42, 0.68);
   font-size: 12px;
@@ -905,7 +1449,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 9px 0;
+  padding: 8px 0;
   border-bottom: 1px solid rgba(120, 185, 255, 0.12);
   font-size: 13px;
   cursor: pointer;
@@ -918,26 +1462,40 @@ onBeforeUnmount(() => {
   margin-top: 2px;
 }
 
-.switch-row input[type='checkbox'] {
-  width: 18px;
-  height: 18px;
+.switch-row input[type='checkbox'],
+.switch-inline input[type='checkbox'] {
+  width: 17px;
+  height: 17px;
   accent-color: #46c8ff;
   cursor: pointer;
 }
 
+.switch-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
 .slider-row {
-  padding: 10px 0;
+  padding: 9px 0;
   border-bottom: 1px solid rgba(120, 185, 255, 0.12);
+}
+
+.slider-row.compact {
+  padding: 5px 0;
+  border-bottom: none;
 }
 
 .slider-head {
   display: flex;
   justify-content: space-between;
-  font-size: 13px;
-  margin-bottom: 6px;
+  font-size: 12px;
+  margin-bottom: 4px;
 }
 
-.slider-row input[type='range'] {
+input[type='range'] {
   width: 100%;
   accent-color: #46c8ff;
 }
@@ -947,49 +1505,36 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 0;
-  border-bottom: 1px solid rgba(120, 185, 255, 0.14);
-}
-
-.shortcut-info {
+  padding: 9px 0;
+  border-bottom: 1px solid rgba(120, 185, 255, 0.12);
   font-size: 13px;
-}
-
-.shortcut-info small {
-  display: block;
-  font-size: 11px;
-  color: #93b7e3;
-  margin-top: 2px;
 }
 
 .shortcut-actions {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-shrink: 0;
 }
 
 .shortcut-btn {
-  padding: 6px 12px;
-  border-radius: 10px;
+  padding: 5px 11px;
+  border-radius: 9px;
   border: 1.5px solid rgba(114, 200, 255, 0.55);
   background: rgba(12, 26, 56, 0.85);
   color: #7eeeff;
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
-  transition: all 140ms ease;
 }
 
 .shortcut-btn.recording {
   border-color: #ffd56b;
   background: rgba(74, 48, 14, 0.88);
   color: #fff0ad;
-  box-shadow: 0 0 12px rgba(255, 213, 107, 0.45);
 }
 
 .reset-mini-btn {
-  padding: 4px 8px;
+  padding: 4px 9px;
   border-radius: 8px;
   border: 1px solid rgba(120, 185, 255, 0.32);
   background: rgba(24, 46, 88, 0.72);
@@ -1005,7 +1550,7 @@ onBeforeUnmount(() => {
 
 .threshold-box {
   margin-top: 8px;
-  padding: 10px 12px;
+  padding: 9px 12px;
   border-radius: 12px;
   background: rgba(11, 23, 48, 0.6);
   border: 1px solid rgba(120, 185, 255, 0.2);
@@ -1021,46 +1566,76 @@ onBeforeUnmount(() => {
   margin-bottom: 4px;
 }
 
-.slider-row.compact {
-  padding: 6px 0;
-  border-bottom: 1px solid rgba(120, 185, 255, 0.08);
-}
-
-.slider-row.compact:last-child {
-  border-bottom: none;
-}
-
-.select-row {
-  padding-top: 10px;
+.field-row {
+  padding: 7px 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  font-size: 13px;
+  gap: 5px;
+  font-size: 12px;
+  color: #b7d7fb;
 }
 
-.select-row select {
-  padding: 8px 10px;
-  border-radius: 10px;
+.field-row.two-col {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.key-input-wrap {
+  display: flex;
+  gap: 6px;
+}
+
+.text-input,
+.prompt-area,
+.search-input {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 9px;
   border: 1px solid rgba(120, 186, 255, 0.35);
-  background: #102145;
-  color: #eaf4ff;
+  background: rgba(10, 21, 46, 0.85);
+  color: #eaf5ff;
   font-size: 12px;
+  font-family: inherit;
+}
+
+.prompt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.prompt-btns {
+  display: flex;
+  gap: 6px;
+}
+
+.prompt-area {
+  resize: vertical;
+  line-height: 1.5;
 }
 
 .capture-action-row {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 12px;
-  margin-bottom: 12px;
+  gap: 10px;
+  margin-bottom: 10px;
 }
 
-.capture-toggle-btn {
-  padding: 10px 18px;
-  font-size: 13px;
+.primary-btn {
+  padding: 8px 15px;
+  border-radius: 10px;
+  border: none;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  background: linear-gradient(135deg, #2d8eff, #53d9ff);
+  color: #071936;
 }
 
-.capture-toggle-btn.active {
+.primary-btn.active {
   background: linear-gradient(135deg, #ff6b6b, #ff965a);
   color: #2c0808;
 }
@@ -1086,7 +1661,7 @@ onBeforeUnmount(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
 .swatch-label {
@@ -1098,18 +1673,13 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 11px;
-  border-radius: 10px;
+  padding: 5px 10px;
+  border-radius: 9px;
   border: 1.5px solid rgba(120, 186, 255, 0.25);
   background: rgba(13, 27, 56, 0.78);
   color: #d6e9ff;
   font-size: 12px;
   cursor: pointer;
-  transition: all 130ms ease;
-}
-
-.swatch-btn:hover {
-  border-color: rgba(110, 200, 255, 0.65);
 }
 
 .swatch-btn.active {
@@ -1120,123 +1690,153 @@ onBeforeUnmount(() => {
 }
 
 .swatch-dot {
-  width: 11px;
-  height: 11px;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
   border: 1px solid rgba(255, 255, 255, 0.7);
 }
 
-.obs-url-box {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
-  border-radius: 12px;
-  background: rgba(9, 18, 38, 0.85);
-  border: 1px solid rgba(94, 214, 255, 0.4);
-  margin-bottom: 12px;
-}
-
-.obs-url-box code {
-  font-size: 14px;
-  color: #76eeff;
-}
-
-.primary-btn,
-.secondary-btn {
-  padding: 8px 14px;
-  border-radius: 10px;
-  border: none;
-  font-size: 12px;
-  font-weight: 700;
-  cursor: pointer;
-}
-
-.primary-btn {
-  background: linear-gradient(135deg, #2d8eff, #53d9ff);
-  color: #071936;
-}
-
-.secondary-btn {
-  margin-top: 10px;
-  background: rgba(92, 166, 255, 0.22);
-  color: #d7eeff;
-  border: 1px solid rgba(120, 186, 255, 0.4);
-}
-
 .guide-list {
+  margin-top: 8px;
   padding-left: 18px;
   font-size: 12px;
   line-height: 1.7;
   color: #bdd8f8;
+}
+
+.compact-details {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(120, 186, 255, 0.22);
+}
+
+.compact-details summary {
+  font-size: 12px;
+  color: #8eb8e8;
+  cursor: pointer;
+}
+
+.obs-inline {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgba(9, 18, 38, 0.85);
+}
+
+.obs-inline code {
+  font-size: 12px;
+  color: #76eeff;
+}
+
+.tts-hint {
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: rgba(9, 20, 42, 0.68);
+  font-size: 12px;
+  color: #79f0ff;
+}
+
+.tts-sliders {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.tts-subbox {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(9, 20, 42, 0.58);
+  border: 1px solid rgba(120, 186, 255, 0.2);
+}
+
+.test-dm-box {
+  display: flex;
+  gap: 8px;
   margin-bottom: 10px;
 }
 
-.obs-toggle {
-  border-bottom: none;
-  padding-top: 12px;
-  border-top: 1px solid rgba(120, 185, 255, 0.16);
+.test-dm-box .user-in {
+  width: 110px;
+  flex-shrink: 0;
 }
 
-.preset-stack {
+.test-dm-box .msg-in {
+  flex: 1;
+}
+
+.ai-log-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-height: 240px;
+  overflow-y: auto;
 }
 
-.preset-btn {
-  text-align: left;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid rgba(120, 186, 255, 0.28);
-  background: rgba(15, 31, 64, 0.75);
-  color: #eaf5ff;
-  font-size: 13px;
-  cursor: pointer;
-  transition: all 130ms ease;
-}
-
-.preset-btn:hover {
-  background: rgba(45, 108, 224, 0.42);
-  border-color: #66d9ff;
-}
-
-.api-desc {
+.ai-log-empty {
+  padding: 16px;
+  text-align: center;
   font-size: 12px;
-  line-height: 1.5;
-  color: #b4d1f5;
-  margin-bottom: 10px;
+  color: #8ab0de;
+  border: 1px dashed rgba(120, 186, 255, 0.25);
+  border-radius: 10px;
 }
 
-.code-block {
-  padding: 10px 12px;
+.ai-log-item {
+  padding: 8px 11px;
   border-radius: 10px;
-  background: rgba(7, 15, 32, 0.88);
-  border: 1px solid rgba(110, 175, 255, 0.25);
+  background: rgba(10, 22, 48, 0.78);
+  border: 1px solid rgba(120, 186, 255, 0.24);
+  font-size: 12px;
+}
+
+.ai-log-item.error {
+  border-color: rgba(255, 118, 118, 0.5);
+}
+
+.ai-log-meta {
+  display: flex;
+  justify-content: space-between;
   font-size: 11px;
-  line-height: 1.55;
-  color: #8eeeff;
-  overflow-x: auto;
-  white-space: pre-wrap;
-  word-break: break-all;
+  color: #9ec4ee;
+  margin-bottom: 4px;
+}
+
+.ai-log-reply {
+  color: #79f2ff;
+  font-weight: 600;
+}
+
+.ai-meme-tag {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  background: rgba(88, 178, 255, 0.22);
+  color: #c9ecff;
+}
+
+.ai-log-err {
+  color: #ff9c9c;
+  font-size: 11px;
+}
+
+.gallery-switch {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
 }
 
 .toolbar {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  margin-bottom: 14px;
-}
-
-.search-input {
-  width: 100%;
-  padding: 9px 12px;
-  border-radius: 10px;
-  border: 1px solid rgba(120, 186, 255, 0.35);
-  background: rgba(10, 21, 46, 0.8);
-  color: #ffffff;
-  font-size: 13px;
+  margin-bottom: 12px;
 }
 
 .cat-chips {
@@ -1246,7 +1846,7 @@ onBeforeUnmount(() => {
 }
 
 .chip {
-  padding: 5px 11px;
+  padding: 5px 12px;
   border-radius: 999px;
   border: 1px solid rgba(120, 186, 255, 0.3);
   background: rgba(16, 33, 68, 0.7);
@@ -1264,7 +1864,7 @@ onBeforeUnmount(() => {
 
 .anim-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
   gap: 8px;
 }
 
@@ -1272,7 +1872,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 9px 11px;
+  padding: 8px 11px;
   border-radius: 10px;
   border: 1px solid rgba(120, 186, 255, 0.22);
   background: rgba(13, 28, 58, 0.72);
@@ -1280,7 +1880,74 @@ onBeforeUnmount(() => {
   font-size: 12px;
   text-align: left;
   cursor: pointer;
-  transition: all 120ms ease;
+}
+
+.bubble-custom-grid {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 14px;
+  align-items: center;
+}
+
+.bubble-custom-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bubble-preview-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 92px;
+  padding: 14px;
+  border-radius: 12px;
+  background: rgba(8, 18, 40, 0.65);
+  border: 1px dashed rgba(120, 186, 255, 0.28);
+}
+
+.bubble-preview {
+  max-width: 100%;
+  padding: 10px 14px;
+  border-radius: 16px;
+  font-weight: 900;
+  line-height: 1.32;
+  word-break: break-word;
+  transition: all 140ms ease;
+}
+
+.bubble-preview.preview-classic {
+  background: #ffffff;
+  border: 3px solid #38b6ff;
+  color: #0b1936;
+}
+
+.bubble-preview.preview-neon_ocean {
+  background: #0d1c3c;
+  border: 3px solid #5ae8ff;
+  color: #f0faff;
+}
+
+.bubble-preview.preview-cream_cute {
+  background: #fff9f2;
+  border: 3px solid #ff9ec4;
+  border-radius: 22px;
+  color: #4f2a3d;
+}
+
+.bubble-preview.preview-comic_pop {
+  background: #fff8d6;
+  border: 3px solid #121826;
+  border-radius: 12px;
+  box-shadow: 4px 4px 0 #121826;
+  color: #121826;
+}
+
+.bubble-preview.preview-minimal_dark {
+  background: #141822;
+  border: 2px solid #88b8ff;
+  border-radius: 10px;
+  color: #ffffff;
 }
 
 .anim-card:hover {
@@ -1301,7 +1968,7 @@ onBeforeUnmount(() => {
 
 .meme-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
   gap: 10px;
 }
 
@@ -1317,17 +1984,15 @@ onBeforeUnmount(() => {
   color: #e6f3ff;
   font-size: 11px;
   cursor: pointer;
-  transition: transform 130ms ease, border-color 130ms ease;
 }
 
 .meme-card:hover {
-  transform: translateY(-2px);
   border-color: #6ce3ff;
 }
 
 .meme-card img {
-  width: 78px;
-  height: 78px;
+  width: 74px;
+  height: 74px;
   object-fit: contain;
 }
 </style>

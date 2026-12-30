@@ -10,6 +10,7 @@ import fireStage3 from '../assets/fire_stage_3.png';
 const props = defineProps<{
   input: LiveInputVisualState;
   showCpsBadge: boolean;
+  hidePill?: boolean;
 }>();
 
 const STAGES = [
@@ -120,8 +121,8 @@ defineExpose({ getHitElements });
       />
     </div>
 
-    <!-- Compact Heat & Speed Indicator Pill -->
-    <div v-if="showCpsBadge" class="heat-pill" :class="`stage-${stage}`">
+    <!-- Compact Heat & Speed Indicator Pill (smoothly hides while AI chat bubble is speaking above head) -->
+    <div v-if="showCpsBadge && !hidePill" class="heat-pill" :class="`stage-${stage}`">
       <span class="heat-label">{{ stageBadgeText }}</span>
       <div class="heat-bar-track">
         <div class="heat-bar-fill" :style="{ width: `${Math.round(input.typingHeat)}%` }" />

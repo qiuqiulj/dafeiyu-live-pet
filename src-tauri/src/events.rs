@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InputPayload {
-    /// "key_down" | "key_up" | "mouse_down" | "mouse_up" | "mouse_move" | "mouse_wheel"
+    /// "key_down" | "key_up" | "mouse_down" | "mouse_up" | "mouse_move" | "mouse_wheel" | "pad_down" | "pad_up" | "pad_axis"
     pub kind: String,
     /// "left" | "right" | "both"
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -24,6 +24,19 @@ pub struct InputPayload {
     /// Normalized screen cursor Y (0.0..1.0)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ny: Option<f32>,
+    /// Gamepad analog sticks (-1.0..1.0) and triggers (0.0..1.0)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lx: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ly: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ry: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lt: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rt: Option<f32>,
     /// Mouse wheel delta (+1 up / -1 down)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wheel: Option<i16>,
